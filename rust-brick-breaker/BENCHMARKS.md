@@ -1,22 +1,44 @@
 # Runtime performance benchmarks
 
-This document records CPU-side performance data for the native 2D runtime. The Box2D tables below are **historical measurements captured before the 2026-11-14 migration to Jolt Physics**; they must not be interpreted as Jolt measurements. The active benchmark groups now use the `jolt` and `jolt_frame_sync` names. Criterion numbers are microbenchmark results, not whole-game FPS claims.
+This document records CPU-side performance data for the native 2D runtime. Box2D tables are **historical measurements captured before the 2026-11-14 migration to Jolt Physics**; they must not be interpreted as Jolt measurements. Criterion numbers are microbenchmark results, not whole-game FPS claims.
+
+## OGM-100 — Ogma vs QuickJS-NG
+
+The active scripting comparison uses the pinned `assets/game.js` bytes for both backends. QuickJS-NG remains the reference implementation; Ogma parses/compiles the source to verified OGMB and executes it through an owned Runtime/Context. The comparison separates startup/compile work from steady-state hooks and host calls.
+
+| Criterion group | Benchmark | Workload |
+|---|---|---|
+| `scripting_quickjs` | `context_create_and_evaluate` | Create QuickJS runtime/context and evaluate a small lifecycle script |
+| `scripting_quickjs` | `noop_hook_update` | Invoke a cached no-op update hook |
+| `scripting_ogma` | `context_create_compile_load_and_evaluate` | Create Runtime/Context, parse, compile+verify OGMB, load and evaluate a small lifecycle script |
+| `scripting_ogma` | `noop_hook_update` | Invoke a cached no-op update hook |
+| `ogma_compile` | `brick_breaker_parse_compile_verify` | Parse and compile the exact pinned Brick Breaker JavaScript to verified OGMB |
+| `host_api_quickjs` / `host_api_ogma` | `batch_read_positions/{16,64,256}` | Read 16/64/256 entity positions through the same `engine.entities.readPositions` API into reusable ordinary JS Arrays; sum all components and query input/time |
+| `gameplay_quickjs` / `gameplay_ogma` | `brick_breaker_steady_update` | Execute the same pinned Brick Breaker `game.js` update with equivalent pre-populated host position maps |
+
+The host API comparison deliberately uses ordinary Arrays so the exact same source is accepted by both backends. QuickJS additionally retains its existing `Float32Array` path; that typed-array support is not currently an Ogma compatibility claim. The benchmark primes the gameplay update once before timing and drains host commands per iteration. It measures script execution plus the adapter boundary, not Jolt stepping, Flecs synchronization, rendering or presentation.
+
+The Ogma startup number includes its parse/compile/verify/load pipeline. It is therefore not a like-for-like comparison with QuickJS source evaluation alone; use the separate `ogma_compile` group to inspect compile cost, and compare steady-state hook / host / gameplay groups for runtime execution. Do not subtract one benchmark from another or describe their difference as a pure interpreter overhead without further phase-isolated measurements.
 
 ## Reproduction
 
-Run from rust-brick-breaker/ on the same machine, using the same power profile and without competing CPU-heavy workloads:
+Run from `rust-brick-breaker/` on the same machine, using the same power profile and without competing CPU-heavy workloads:
 
-    cargo bench --bench runtime --locked -- --noplot
+    cargo bench --offline --bench runtime --locked -- --noplot
 
-The before/after table below was generated against the pre-optimization implementation during this development session. Criterion's raw samples and baseline directory live under target/criterion/ and are build output, so they are not committed. A fresh checkout cannot recreate that historical baseline from this branch alone; retain the original local target/criterion/before directory when you need the exact historical comparison.
+Before timing, build the benchmark binary without running measurements:
 
-For subsequent optimization rounds, create a new local baseline before changing the measured implementation, then compare against that named baseline after the change:
+    cargo bench --offline --bench runtime --locked --no-run
 
-    cargo bench --bench runtime --locked -- --save-baseline round-1
-    # implement the next optimization without deleting target/criterion
-    cargo bench --bench runtime --locked -- --baseline round-1 --noplot
+For OGM-100 collect three independent named rounds without changing source, toolchain, power profile or background load:
 
-Do not overwrite the historical before baseline. Use the same host, power mode, build profile, sample settings and workload for both sides. The suite uses Criterion 0.8.2 and Criterion's optimized benchmark profile.
+    cargo bench --offline --bench runtime --locked -- --save-baseline ogm100-round-1 --noplot
+    cargo bench --offline --bench runtime --locked -- --save-baseline ogm100-round-2 --noplot
+    cargo bench --offline --bench runtime --locked -- --save-baseline ogm100-round-3 --noplot
+
+Run a focused subset using a Criterion filter when diagnosing one phase, but use the same filter for all rounds. Preserve `target/criterion/` until raw outputs have been copied into the experiment record. The baseline directories and raw samples are build artifacts and are not committed. Record the exact command, commit IDs, source hashes, `rustc -Vv`, `cargo -V`, OS/build, CPU, power mode, Criterion settings and any competing load alongside every result set.
+
+For comparisons between two implementations, use distinct named baselines and Criterion's confidence intervals; do not overwrite the historical QuickJS or Box2D baselines. Report per-operation latency distributions (p50/p95/p99 where raw samples support them) and Criterion's estimate/95% confidence interval. If a percentile cannot be reconstructed from the retained raw samples, mark it unavailable instead of estimating it from the mean. Three rounds are independent repetitions, not three sets of Criterion iterations pooled into one artificial sample.
 
 ## Measurement environment
 
@@ -29,23 +51,71 @@ Do not overwrite the historical before baseline. Use the same host, power mode, 
 | Benchmark framework | Criterion 0.8.2 |
 | Workload | Native CPU microbenchmarks; no GPU frame capture |
 
+### OGM-100 measurement environment
+
+This environment was recorded for the 2026-12-03 Ogma/QuickJS-NG experiment; the older environment table above belongs to the historical benchmark runs.
+
+| Item | OGM-100 value |
+|---|---|
+| OS | Windows 11 IoT Enterprise LTSC, build 26100 |
+| CPU | AMD Ryzen 5 5600H with Radeon Graphics, 6 cores / 12 logical processors |
+| Installed RAM | 59.9 GiB |
+| Rust target | x86_64-pc-windows-msvc |
+| Rust compiler | rustc 1.100.0 (0ef1bc386, 2026-11-09) |
+| Cargo | cargo 1.100.0 (3acc79c0c, 2026-11-05) |
+| Benchmark framework | Criterion 0.8.2 |
+| Profile / settings | Optimized, 1 s warm-up, 2 s measurement target, 30 samples |
+| GPU | Not used by these benchmarks |
+
+Pinned consumer baseline: `cge-experiments` commit `91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c`. The tested inputs are unchanged: `scripts/game.ts` SHA-1 `404916d5416077528920d9dbbf5a4769f5c8a502` and generated `assets/game.js` SHA-1 `4fddc001d9ff946280309d72e38c0c72a0f57f31`. Both runtime backends consume the same JavaScript bytes in the gameplay benchmark.
+
+### OGM-100 results — three independent rounds
+
+Criterion's estimate column is the arithmetic mean of the three round-specific point estimates. The CI column is the outer range spanning the lower and upper bounds of the three separate 95% confidence intervals; it is **not** a pooled confidence interval. p50/p95/p99 are calculated from 90 normalized Criterion sample means (30 per round, elapsed sample time divided by that sample's iteration count). They describe the distribution of batch-mean observations, not individual invocation traces.
+
+| Workload | Criterion mean / outer 95% CI | p50 / p95 / p99 of normalized sample means |
+|---|---:|---:|
+| QuickJS context create + evaluate | 188.736 µs (162.976–219.269) | 183.752 / 221.588 / 298.961 µs |
+| Ogma context create + parse/compile/load/evaluate | 8,674.626 µs (8,060.324–9,738.869) | 8,464.714 / 11,126.171 / 13,173.186 µs |
+| Ogma Brick Breaker parse + compile + verify | 77,303.828 µs (63,767.494–104,040.623) | 69,352.800 / 117,453.600 / 160,462.100 µs |
+| QuickJS no-op lifecycle update | 0.154 µs (0.145–0.172) | 0.150 / 0.181 / 0.214 µs |
+| Ogma no-op lifecycle update | 158.944 µs (149.312–172.770) | 151.944 / 200.850 / 259.705 µs |
+| QuickJS host batch, 16 positions | 8.426 µs (7.701–10.253) | 8.132 / 10.474 / 18.409 µs |
+| Ogma host batch, 16 positions | 7,245.997 µs (6,612.305–7,878.595) | 7,205.520 / 8,450.036 / 8,922.225 µs |
+| QuickJS host batch, 64 positions | 24.279 µs (21.937–27.091) | 23.557 / 31.289 / 40.539 µs |
+| Ogma host batch, 64 positions | 22,064.409 µs (20,702.696–23,526.643) | 21,833.250 / 24,462.300 / 28,515.200 µs |
+| QuickJS host batch, 256 positions | 83.820 µs (69.972–107.045) | 78.232 / 117.489 / 143.499 µs |
+| Ogma host batch, 256 positions | 84,247.304 µs (77,873.493–91,155.574) | 82,613.100 / 98,199.600 / 105,756.700 µs |
+| QuickJS Brick Breaker steady update | 0.941 µs (0.854–1.057) | 0.909 / 1.168 / 1.392 µs |
+| Ogma Brick Breaker steady update | 645.291 µs (589.126–713.670) | 637.066 / 767.211 / 878.778 µs |
+
+The measured Brick Breaker update on Ogma is approximately **686×** the QuickJS point estimate, but its absolute mean is 0.645 ms and its normalized p99 is 0.879 ms. Against a 16.667 ms 60 Hz frame interval, that is approximately 3.9% of the nominal frame budget at the mean and 5.3% at p99. This benchmark includes the JS update and script-to-host adapter calls; it excludes Jolt stepping, Flecs synchronization, GPU work, event polling and presentation, so it is not a full-frame budget result.
+
+The generic batch host API is a separate stress workload, not the exact call mix used by Brick Breaker. Ogma's managed-array batch path scales poorly in this implementation (about 7.2 ms at 16 positions and 84.2 ms at 256), while QuickJS handles the same JS Array source in microseconds. Treat this as a significant host/Heap API limitation for larger data-oriented consumers. The actual sample game uses scalar entity position calls rather than this batch API, which is why the steady gameplay measurement is substantially lower.
+
+The startup numbers are intentionally not a pure interpreter comparison: Ogma includes parse, compile, verify and OGMB load, while QuickJS evaluates source. The separate Ogma compile benchmark isolates the compiler phase. Likewise, the no-op hook difference includes the current cross-runtime lifecycle dispatch and execution APIs.
+
+All three named baseline directories and their `sample.json`/ `estimates.json` files were retained under `target/criterion/` for this experiment. They are build artifacts and are not committed. Gnuplot was unavailable; Criterion used its Plotters backend.
+
 Results are machine-specific. Comparisons are meaningful only when the same binary target, workload, hardware, power mode and background-load conditions are used.
 
 ## What is measured
 
 | Group | Benchmark | Workload |
 |---|---|---|
-| QuickJS | context_create_and_evaluate | Create the runtime/context and evaluate a small game script |
-| QuickJS | noop_hook_update | Invoke a cached empty game.update() hook |
-| Host API | frame_submit_and_update/{16,64,256} | Zero-copy handoff of frame buffers and one batched read of 16, 64 or 256 transforms |
-| Gameplay | brick_breaker_update | Execute the compiled Brick Breaker TypeScript game update |
+| `scripting_quickjs` | context_create_and_evaluate | Create QuickJS runtime/context and evaluate lifecycle source |
+| `scripting_ogma` | context_create_compile_load_and_evaluate | Create Ogma Runtime/Context, parse, compile/verify OGMB, load and evaluate lifecycle source |
+| `scripting_quickjs` / `scripting_ogma` | noop_hook_update | Invoke the cached update lifecycle hook |
+| `ogma_compile` | brick_breaker_parse_compile_verify | Parse and compile the pinned Brick Breaker JavaScript to verified OGMB |
+| `host_api_quickjs` / `host_api_ogma` | batch_read_positions/{16,64,256} | Read entity transforms into reusable JS Arrays and execute the same input/time workload |
+| `gameplay_quickjs` / `gameplay_ogma` | brick_breaker_steady_update | Execute the same pinned Brick Breaker `game.js` update with equivalent frame state |
 | Jolt Physics (current) | jolt/fixed_step/{40,256,1024} | Step a world containing active moving dynamic bodies |
 | Jolt Physics (current) | jolt/positions_snapshot/{40,256,1024} | Copy cached transforms into a reusable positions map |
 | Jolt Physics (current) | jolt/positions_cache_borrow/{40,256,1024} | Borrow the current transform cache without traversing it |
 | Jolt Physics + Flecs (current) | jolt_frame_sync/step_and_sync | Step physics and synchronize only changed transforms in sparse and dense scenes |
 | Flecs | draw_rectangles_snapshot/{40,256,1024} | Extract rectangle render data into a reusable vector |
 
-The host API benchmark pre-allocates the JS entity ID array and Float32Array; those allocations are not charged to each measured frame. Frame-state Rust buffers are handed to the host by swapping ownership and are restored after the synchronous QuickJS update. The physics and Flecs snapshot benchmarks likewise reuse output buffers. The Box2D world contains active bodies; this is not an empty-world benchmark.
+The OGM-100 host benchmark pre-allocates the JS entity ID and output arrays; those script-side allocations are not charged to each measured frame. Frame-state Rust buffers are handed to either backend by swapping ownership and are restored after the synchronous update. The exact same source text is used for QuickJS and Ogma. The OGM-100 gameplay benchmark primes the script once and times steady-state updates; it does not include physics stepping, Flecs sync, rendering or presentation. The Jolt and Flecs benchmarks likewise reuse output buffers. The historical Box2D results below describe active-body workloads and are not empty-world measurements.
 
 ## Historical results — Box2D backend (before Jolt migration)
 

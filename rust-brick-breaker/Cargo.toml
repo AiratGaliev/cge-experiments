@@ -2,15 +2,20 @@
 name = "native-brick-breaker"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.100"
 publish = false
-description = "Scripting-first native 2D runtime using winit, wgpu, Flecs, Jolt Physics, gilrs, miniaudio and QuickJS-NG"
+description = "Scripting-first native 2D runtime using winit, wgpu, Flecs, Jolt Physics, gilrs, miniaudio, QuickJS-NG and experimental Ogma"
 
 [dependencies]
 anyhow = "=1.0.100"
 oxijolt = "=1.5.0"
 bytemuck = { version = "=1.25.0", features = ["derive"] }
 crossbeam-queue = "=0.3.12"
+ogma-compiler = { path = "../../ogma/crates/ogma-compiler" }
+ogma-embedding = { path = "../../ogma/crates/ogma-embedding" }
+ogma-frontend = { path = "../../ogma/crates/ogma-frontend" }
+ogma-runtime = { path = "../../ogma/crates/ogma-runtime" }
+oxc_allocator = "=0.158.0"
 flecs_ecs = "=0.2.2"
 gilrs = "=0.11.2"
 maudio = { version = "=0.1.15", default-features = false, features = ["engine"] }

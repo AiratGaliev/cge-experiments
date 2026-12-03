@@ -40,7 +40,7 @@ impl RigidBodyKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PhysicsMaterial {
     /// Planar surface density in kg/m².
     pub density: f32,

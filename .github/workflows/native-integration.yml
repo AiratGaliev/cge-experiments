@@ -27,20 +27,31 @@ jobs:
     timeout-minutes: 30
     defaults:
       run:
-        working-directory: rust-brick-breaker
+        working-directory: cge-experiments/rust-brick-breaker
 
     steps:
       - name: Checkout event commit
         uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
+          path: cge-experiments
+
+      # The consumer uses ../ogma as a sibling workspace dependency.
+      # Merge the matching Ogma OGM-100 implementation into dev before
+      # running consumer CI so this checkout contains the required APIs.
+      - name: Checkout Ogma workspace
+        uses: actions/checkout@v4
+        with:
+          repository: AiratGaliev/ogma
+          ref: dev
+          path: ogma
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: rust-brick-breaker/package-lock.json
+          cache-dependency-path: cge-experiments/rust-brick-breaker/package-lock.json
 
       - name: Install Linux native build prerequisites
         if: runner.os == 'Linux'
@@ -68,12 +79,12 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.97.0
+          toolchain: 1.100.0
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: rust-brick-breaker -> target
+          workspaces: cge-experiments/rust-brick-breaker -> cge-experiments/rust-brick-breaker/target
 
       - name: Run Rust unit and integration tests
         run: cargo test --all-targets --locked
@@ -120,7 +131,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $executable = Join-Path $env:GITHUB_WORKSPACE 'rust-brick-breaker\target\debug\native-brick-breaker.exe'
+          $executable = Join-Path $env:GITHUB_WORKSPACE 'cge-experiments\rust-brick-breaker\target\debug\native-brick-breaker.exe'
           if (-not (Test-Path -LiteralPath $executable)) {
             throw "Native executable was not produced: $executable"
           }
@@ -153,7 +164,7 @@ jobs:
           if ($importsText.IndexOf('SDL3.dll', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
             throw "The Windows executable still imports SDL3.dll."
           }
-          $sdlArtifacts = Get-ChildItem -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'rust-brick-breaker\target') -Filter 'SDL3.dll' -File -Recurse -ErrorAction SilentlyContinue
+          $sdlArtifacts = Get-ChildItem -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'cge-experiments\rust-brick-breaker\target') -Filter 'SDL3.dll' -File -Recurse -ErrorAction SilentlyContinue
           if ($sdlArtifacts) {
             throw "SDL3 runtime artifacts were produced: $($sdlArtifacts.FullName -join ', ')"
           }

@@ -20,13 +20,24 @@ jobs:
     timeout-minutes: 30
     defaults:
       run:
-        working-directory: rust-brick-breaker
+        working-directory: cge-experiments/rust-brick-breaker
 
     steps:
       - name: Checkout event commit
         uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
+          path: cge-experiments
+
+      # The consumer uses ../ogma as a sibling workspace dependency.
+      # Merge the matching Ogma OGM-100 implementation into dev before
+      # running consumer CI so this checkout contains the required APIs.
+      - name: Checkout Ogma workspace
+        uses: actions/checkout@v4
+        with:
+          repository: AiratGaliev/ogma
+          ref: dev
+          path: ogma
 
       - name: Validate pull request routing
         if: github.event_name == 'pull_request'
@@ -77,12 +88,12 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: rust-brick-breaker/package-lock.json
+          cache-dependency-path: cge-experiments/rust-brick-breaker/package-lock.json
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.97.0
+          toolchain: 1.100.0
           components: rustfmt, clippy
 
       - name: Install Linux native build prerequisites
@@ -115,7 +126,7 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: rust-brick-breaker -> target
+          workspaces: cge-experiments/rust-brick-breaker -> cge-experiments/rust-brick-breaker/target
 
       - name: Verify SDL3 and Bevy physics dependencies are absent
         shell: bash

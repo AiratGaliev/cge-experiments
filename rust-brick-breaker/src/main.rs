@@ -16,7 +16,7 @@ use native_brick_breaker::{
     input::{GamepadManager, GamepadState, InputState, key_name},
     physics::PhysicsWorld,
     render::Renderer,
-    scripting::{RuntimeCommand, ScriptEngine},
+    scripting::{RuntimeCommand, ScriptBackend, ScriptRuntime},
 };
 
 const WINDOW_WIDTH: u32 = 960;
@@ -30,7 +30,7 @@ struct Runtime {
     _audio: Audio,
     physics: PhysicsWorld,
     scene: EcsWorld,
-    script: ScriptEngine,
+    script: ScriptRuntime,
     input: InputState,
     gamepad: GamepadManager,
     last_frame: Instant,
@@ -52,8 +52,9 @@ impl Runtime {
         let mut physics =
             PhysicsWorld::new([0.0, 0.0]).context("initialize planar Jolt Physics world")?;
 
-        let script = ScriptEngine::new(script_path, audio.sample_queue())
-            .context("load and initialize embedded QuickJS-NG game script")?;
+        let backend = ScriptBackend::from_env()?;
+        let mut script = ScriptRuntime::new(script_path, audio.sample_queue(), backend)
+            .with_context(|| format!("load game script with {backend:?}"))?;
         script.initialize().context("initialize TypeScript game")?;
 
         let mut commands = Vec::new();
@@ -69,6 +70,7 @@ impl Runtime {
 
         println!("GPU adapter: {}", renderer.adapter_name());
         println!("Game script: {}", script_path.display());
+        println!("Scripting backend: {:?}", script.backend());
         println!(
             "Initial scene: {} ECS entities, {} rectangles, {} circles, {} text labels, {} Jolt bodies",
             scene.entity_count(),
@@ -168,7 +170,7 @@ impl Runtime {
         Ok(())
     }
 
-    fn shutdown(&self) -> Result<()> {
+    fn shutdown(&mut self) -> Result<()> {
         self.script.shutdown().context("shutdown TypeScript game")
     }
 }
@@ -283,7 +285,7 @@ impl ApplicationHandler for RuntimeApp {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(runtime) = self.runtime.as_ref()
+        if let Some(runtime) = self.runtime.as_mut()
             && let Err(error) = runtime.shutdown()
         {
             if self.error.is_none() {

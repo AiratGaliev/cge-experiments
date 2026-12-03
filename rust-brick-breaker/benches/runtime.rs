@@ -11,8 +11,11 @@ use native_brick_breaker::{
     ecs::EcsWorld,
     input::GamepadState,
     physics::{PhysicsExecutionMode, PhysicsMaterial, PhysicsWorld, RigidBodyKind},
-    scripting::ScriptEngine,
+    scripting::{OgmaScriptEngine, RuntimeCommand, ScriptEngine},
 };
+use ogma_compiler::compile_to_bytecode;
+use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
+use oxc_allocator::Allocator;
 
 const FIXED_STEP: f32 = 1.0 / 60.0;
 const BENCH_AUDIO_CAPACITY: usize = 4096;
@@ -22,119 +25,271 @@ fn audio_queue() -> Arc<ArrayQueue<f32>> {
     Arc::new(ArrayQueue::new(BENCH_AUDIO_CAPACITY))
 }
 
-fn bench_script(c: &mut Criterion) {
-    let mut group = c.benchmark_group("quickjs");
-    group.warm_up_time(Duration::from_secs(1));
-    group.measurement_time(Duration::from_secs(2));
-    group.sample_size(30);
+fn host_api_source(positions_count: u32) -> String {
+    let ids = (1..=positions_count)
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let output_values = vec!["0"; positions_count as usize * 2].join(", ");
+    format!(
+        r#"
+            globalThis.game = {{
+                ids: [{ids}],
+                positions: [{output_values}],
+                initialize: function() {{}},
+                update: function(engine) {{
+                    engine.entities.readPositions(this.ids, this.positions);
+                    let sum = 0;
+                    for (let index = 0; index < this.positions.length; index += 1) {{
+                        sum += this.positions[index];
+                    }}
+                    for (let index = 0; index < 8; index += 1) {{
+                        if (engine.input.isDown("A")) sum += 1;
+                    }}
+                    this.sum = sum + engine.time.deltaSeconds();
+                }},
+                shutdown: function() {{}}
+            }};
+        "#
+    )
+}
 
-    let queue = audio_queue();
+fn initial_positions(commands: &[RuntimeCommand]) -> HashMap<u32, [f32; 2]> {
+    let mut positions = HashMap::new();
+    for command in commands {
+        match command {
+            RuntimeCommand::CreateRectangle {
+                entity_id, x, y, ..
+            }
+            | RuntimeCommand::CreateCircle {
+                entity_id, x, y, ..
+            }
+            | RuntimeCommand::CreateText {
+                entity_id, x, y, ..
+            } => {
+                positions.insert(*entity_id, [*x, *y]);
+            }
+            _ => {}
+        }
+    }
+    positions
+}
+
+fn bench_script(c: &mut Criterion) {
     let source = r#"
         globalThis.game = {
             frames: 0,
-            initialize() {},
-            update() { this.frames += 1; },
-            shutdown() {}
+            initialize: function() {},
+            update: function() { this.frames += 1; },
+            shutdown: function() {}
         };
     "#;
-    group.bench_function("context_create_and_evaluate", |b| {
+
+    let mut quickjs = c.benchmark_group("scripting_quickjs");
+    quickjs.warm_up_time(Duration::from_secs(1));
+    quickjs.measurement_time(Duration::from_secs(2));
+    quickjs.sample_size(30);
+    let quickjs_queue = audio_queue();
+    quickjs.bench_function("context_create_and_evaluate", |b| {
         b.iter(|| {
-            black_box(ScriptEngine::from_source(black_box(source), Arc::clone(&queue)).unwrap())
+            black_box(
+                ScriptEngine::from_source(black_box(source), Arc::clone(&quickjs_queue)).unwrap(),
+            )
         });
     });
-
-    let script = ScriptEngine::from_source(source, Arc::clone(&queue)).unwrap();
-    script.initialize().unwrap();
-    group.bench_function("noop_hook_update", |b| {
-        b.iter(|| script.update().unwrap());
+    let quickjs_script = ScriptEngine::from_source(source, Arc::clone(&quickjs_queue)).unwrap();
+    quickjs_script.initialize().unwrap();
+    quickjs.bench_function("noop_hook_update", |b| {
+        b.iter(|| quickjs_script.update().unwrap());
     });
-    drop(group);
+    drop(quickjs);
 
-    let mut group = c.benchmark_group("quickjs_host_api");
-    group.warm_up_time(Duration::from_secs(1));
-    group.measurement_time(Duration::from_secs(2));
-    group.sample_size(30);
-
-    for positions_count in [16_u32, 64, 256] {
-        let source = format!(
-            r#"
-                globalThis.game = {{
-                    ids: Array.from({{ length: {positions_count} }}, (_, index) => index + 1),
-                    positions: new Float32Array({positions_count} * 2),
-                    initialize() {{}},
-                    update(engine) {{
-                        engine.entities.readPositions(this.ids, this.positions);
-                        let sum = 0;
-                        for (let index = 0; index < this.positions.length; index += 1) {{
-                            sum += this.positions[index];
-                        }}
-                        for (let index = 0; index < 8; index += 1) {{
-                            if (engine.input.isDown("A")) sum += 1;
-                        }}
-                        this.sum = sum + engine.time.deltaSeconds();
-                    }},
-                    shutdown() {{}}
-                }};
-            "#
-        );
-        let script = ScriptEngine::from_source(&source, audio_queue()).unwrap();
-        script.initialize().unwrap();
-        let mut positions = (1..=positions_count)
-            .map(|id| (id, [id as f32 * 0.5, id as f32 * -0.25]))
-            .collect::<HashMap<_, _>>();
-        let mut keys_down = HashSet::from([String::from("A")]);
-        let mut keys_pressed = HashSet::new();
-        let mut collisions = Vec::new();
-
-        group.throughput(Throughput::Elements(u64::from(positions_count)));
-        group.bench_with_input(
-            BenchmarkId::new("frame_submit_and_update", positions_count),
-            &positions_count,
-            |b, _| {
-                b.iter(|| {
-                    script
-                        .update_frame(
-                            FIXED_STEP,
-                            &mut keys_down,
-                            &mut keys_pressed,
-                            GamepadState::default(),
-                            &mut positions,
-                            &mut collisions,
-                        )
-                        .unwrap();
-                    black_box(script.drain_commands());
-                });
-            },
-        );
-    }
-    drop(group);
-
-    let mut group = c.benchmark_group("gameplay_typescript");
-    group.warm_up_time(Duration::from_secs(1));
-    group.measurement_time(Duration::from_secs(2));
-    group.sample_size(30);
-    let game_source = include_str!("../assets/game.js");
-    let game = ScriptEngine::from_source(game_source, audio_queue()).unwrap();
-    game.initialize().unwrap();
-    black_box(game.drain_commands());
-    let mut positions = (1..=48_u32)
-        .map(|id| (id, [id as f32 * 0.01, id as f32 * -0.02]))
-        .collect::<HashMap<_, _>>();
-    let mut keys_down = HashSet::new();
-    let mut keys_pressed = HashSet::new();
-    let mut collisions = Vec::new();
-    group.bench_function("brick_breaker_update", |b| {
+    let mut ogma = c.benchmark_group("scripting_ogma");
+    ogma.warm_up_time(Duration::from_secs(1));
+    ogma.measurement_time(Duration::from_secs(2));
+    ogma.sample_size(30);
+    let ogma_queue = audio_queue();
+    ogma.bench_function("context_create_compile_load_and_evaluate", |b| {
         b.iter(|| {
-            game.update_frame(
-                FIXED_STEP,
-                &mut keys_down,
-                &mut keys_pressed,
-                GamepadState::default(),
-                &mut positions,
-                &mut collisions,
+            black_box(
+                OgmaScriptEngine::from_source(black_box(source), Arc::clone(&ogma_queue)).unwrap(),
             )
-            .unwrap();
-            black_box(game.drain_commands());
+        });
+    });
+    let mut ogma_script = OgmaScriptEngine::from_source(source, Arc::clone(&ogma_queue)).unwrap();
+    ogma_script.initialize().unwrap();
+    ogma.bench_function("noop_hook_update", |b| {
+        b.iter(|| ogma_script.update().unwrap());
+    });
+    drop(ogma);
+
+    let game_source = include_str!("../assets/game.js");
+    let mut compile = c.benchmark_group("ogma_compile");
+    compile.warm_up_time(Duration::from_secs(1));
+    compile.measurement_time(Duration::from_secs(2));
+    compile.sample_size(30);
+    compile.bench_function("brick_breaker_parse_compile_verify", |b| {
+        b.iter(|| {
+            let allocator = Allocator::default();
+            let source_file = SourceFile::new(
+                "brick-breaker-bench",
+                "memory:///brick-breaker-bench.js",
+                None,
+                game_source,
+            )
+            .expect("benchmark source file");
+            let parsed = parse(&allocator, &source_file, ParseRequestOptions::default())
+                .expect("pinned Brick Breaker JavaScript parses");
+            black_box(
+                compile_to_bytecode(&parsed)
+                    .expect("pinned Brick Breaker JavaScript compiles and verifies"),
+            );
+        });
+    });
+    drop(compile);
+
+    for (backend, is_ogma) in [("quickjs", false), ("ogma", true)] {
+        let mut group = c.benchmark_group(format!("host_api_{backend}"));
+        group.warm_up_time(Duration::from_secs(1));
+        group.measurement_time(Duration::from_secs(2));
+        group.sample_size(30);
+
+        for positions_count in [16_u32, 64, 256] {
+            let source = host_api_source(positions_count);
+            let mut positions = (1..=positions_count)
+                .map(|id| (id, [id as f32 * 0.5, id as f32 * -0.25]))
+                .collect::<HashMap<_, _>>();
+            let mut keys_down = HashSet::from([String::from("A")]);
+            let mut keys_pressed = HashSet::new();
+            let mut collisions = Vec::new();
+
+            if is_ogma {
+                let mut script = OgmaScriptEngine::from_source(&source, audio_queue()).unwrap();
+                script.initialize().unwrap();
+                black_box(script.drain_commands());
+                group.throughput(Throughput::Elements(u64::from(positions_count)));
+                group.bench_with_input(
+                    BenchmarkId::new("batch_read_positions", positions_count),
+                    &positions_count,
+                    |b, _| {
+                        b.iter(|| {
+                            script
+                                .update_frame(
+                                    FIXED_STEP,
+                                    &mut keys_down,
+                                    &mut keys_pressed,
+                                    GamepadState::default(),
+                                    &mut positions,
+                                    &mut collisions,
+                                )
+                                .unwrap();
+                            black_box(script.drain_commands());
+                        });
+                    },
+                );
+            } else {
+                let script = ScriptEngine::from_source(&source, audio_queue()).unwrap();
+                script.initialize().unwrap();
+                black_box(script.drain_commands());
+                group.throughput(Throughput::Elements(u64::from(positions_count)));
+                group.bench_with_input(
+                    BenchmarkId::new("batch_read_positions", positions_count),
+                    &positions_count,
+                    |b, _| {
+                        b.iter(|| {
+                            script
+                                .update_frame(
+                                    FIXED_STEP,
+                                    &mut keys_down,
+                                    &mut keys_pressed,
+                                    GamepadState::default(),
+                                    &mut positions,
+                                    &mut collisions,
+                                )
+                                .unwrap();
+                            black_box(script.drain_commands());
+                        });
+                    },
+                );
+            }
+        }
+        drop(group);
+    }
+
+    let mut quickjs_game_group = c.benchmark_group("gameplay_quickjs");
+    quickjs_game_group.warm_up_time(Duration::from_secs(1));
+    quickjs_game_group.measurement_time(Duration::from_secs(2));
+    quickjs_game_group.sample_size(30);
+    let quickjs_game = ScriptEngine::from_source(game_source, audio_queue()).unwrap();
+    quickjs_game.initialize().unwrap();
+    let quickjs_commands = quickjs_game.drain_commands();
+    let mut quickjs_positions = initial_positions(&quickjs_commands);
+    let mut quickjs_keys_down = HashSet::new();
+    let mut quickjs_keys_pressed = HashSet::new();
+    let mut quickjs_collisions = Vec::new();
+    quickjs_game
+        .update_frame(
+            FIXED_STEP,
+            &mut quickjs_keys_down,
+            &mut quickjs_keys_pressed,
+            GamepadState::default(),
+            &mut quickjs_positions,
+            &mut quickjs_collisions,
+        )
+        .unwrap();
+    black_box(quickjs_game.drain_commands());
+    quickjs_game_group.bench_function("brick_breaker_steady_update", |b| {
+        b.iter(|| {
+            quickjs_game
+                .update_frame(
+                    FIXED_STEP,
+                    &mut quickjs_keys_down,
+                    &mut quickjs_keys_pressed,
+                    GamepadState::default(),
+                    &mut quickjs_positions,
+                    &mut quickjs_collisions,
+                )
+                .unwrap();
+            black_box(quickjs_game.drain_commands());
+        });
+    });
+    drop(quickjs_game_group);
+
+    let mut ogma_game_group = c.benchmark_group("gameplay_ogma");
+    ogma_game_group.warm_up_time(Duration::from_secs(1));
+    ogma_game_group.measurement_time(Duration::from_secs(2));
+    ogma_game_group.sample_size(30);
+    let mut ogma_game = OgmaScriptEngine::from_source(game_source, audio_queue()).unwrap();
+    ogma_game.initialize().unwrap();
+    let ogma_commands = ogma_game.drain_commands();
+    let mut ogma_positions = initial_positions(&ogma_commands);
+    let mut ogma_keys_down = HashSet::new();
+    let mut ogma_keys_pressed = HashSet::new();
+    let mut ogma_collisions = Vec::new();
+    ogma_game
+        .update_frame(
+            FIXED_STEP,
+            &mut ogma_keys_down,
+            &mut ogma_keys_pressed,
+            GamepadState::default(),
+            &mut ogma_positions,
+            &mut ogma_collisions,
+        )
+        .unwrap();
+    black_box(ogma_game.drain_commands());
+    ogma_game_group.bench_function("brick_breaker_steady_update", |b| {
+        b.iter(|| {
+            ogma_game
+                .update_frame(
+                    FIXED_STEP,
+                    &mut ogma_keys_down,
+                    &mut ogma_keys_pressed,
+                    GamepadState::default(),
+                    &mut ogma_positions,
+                    &mut ogma_collisions,
+                )
+                .unwrap();
+            black_box(ogma_game.drain_commands());
         });
     });
 }
