@@ -30,3 +30,7 @@ criterion = "=0.8.2"
 [[bench]]
 name = "runtime"
 harness = false
+
+[[bench]]
+name = "array_allocations"
+harness = false

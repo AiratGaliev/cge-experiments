@@ -15,6 +15,7 @@ use native_brick_breaker::{
 };
 use ogma_compiler::compile_to_bytecode;
 use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
+use ogma_runtime::{Heap, HeapConfig, Value};
 use oxc_allocator::Allocator;
 
 const FIXED_STEP: f32 = 1.0 / 60.0;
@@ -47,6 +48,60 @@ fn host_api_source(positions_count: u32) -> String {
                         if (engine.input.isDown("A")) sum += 1;
                     }}
                     this.sum = sum + engine.time.deltaSeconds();
+                }},
+                shutdown: function() {{}}
+            }};
+        "#
+    )
+}
+
+fn host_transfer_source(positions_count: u32) -> String {
+    let ids = (1..=positions_count)
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let output_values = vec!["0"; positions_count as usize * 2].join(", ");
+    format!(
+        r#"
+            globalThis.game = {{
+                ids: [{ids}],
+                positions: [{output_values}],
+                initialize: function() {{}},
+                update: function(engine) {{
+                    engine.entities.readPositions(this.ids, this.positions);
+                }},
+                shutdown: function() {{}}
+            }};
+        "#
+    )
+}
+const ARRAY_BENCH_PASSES: u32 = 4;
+
+fn managed_array_source(element_count: u32, write_elements: bool) -> String {
+    let initial_values = (0..element_count)
+        .map(|value| value.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let operation = if write_elements {
+        "this.values[index] = index + pass;"
+    } else {
+        "sum += this.values[index];"
+    };
+
+    format!(
+        r#"
+            globalThis.game = {{
+                values: [{initial_values}],
+                checksum: 0,
+                initialize: function() {{}},
+                update: function() {{
+                    let sum = 0;
+                    for (let pass = 0; pass < {ARRAY_BENCH_PASSES}; pass += 1) {{
+                        for (let index = 0; index < this.values.length; index += 1) {{
+                            {operation}
+                        }}
+                    }}
+                    this.checksum = sum;
                 }},
                 shutdown: function() {{}}
             }};
@@ -216,6 +271,254 @@ fn bench_script(c: &mut Criterion) {
         drop(group);
     }
 
+    // Isolate the readPositions host callback and its managed Array transfers.
+    // The JS workload intentionally does not scan the output or call unrelated
+    // input/time APIs, so the measured cost remains at the host/Array boundary.
+    for (backend, is_ogma) in [("quickjs", false), ("ogma", true)] {
+        let mut group = c.benchmark_group(format!("host_transfer_{backend}"));
+        group.warm_up_time(Duration::from_secs(1));
+        group.measurement_time(Duration::from_secs(2));
+        group.sample_size(30);
+
+        for positions_count in [16_u32, 64, 256, 1024] {
+            let source = host_transfer_source(positions_count);
+            let mut positions = (1..=positions_count)
+                .map(|id| (id, [id as f32 * 0.5, id as f32 * -0.25]))
+                .collect::<HashMap<_, _>>();
+            let mut keys_down = HashSet::new();
+            let mut keys_pressed = HashSet::new();
+            let mut collisions = Vec::new();
+
+            if is_ogma {
+                let mut script = OgmaScriptEngine::from_source(&source, audio_queue()).unwrap();
+                script.initialize().unwrap();
+                black_box(script.drain_commands());
+                group.throughput(Throughput::Elements(u64::from(positions_count)));
+                group.bench_function(BenchmarkId::new("read_positions", positions_count), |b| {
+                    b.iter(|| {
+                        script
+                            .update_frame(
+                                FIXED_STEP,
+                                &mut keys_down,
+                                &mut keys_pressed,
+                                GamepadState::default(),
+                                &mut positions,
+                                &mut collisions,
+                            )
+                            .unwrap();
+                        black_box(script.drain_commands());
+                    });
+                });
+            } else {
+                let script = ScriptEngine::from_source(&source, audio_queue()).unwrap();
+                script.initialize().unwrap();
+                black_box(script.drain_commands());
+                group.throughput(Throughput::Elements(u64::from(positions_count)));
+                group.bench_function(BenchmarkId::new("read_positions", positions_count), |b| {
+                    b.iter(|| {
+                        script
+                            .update_frame(
+                                FIXED_STEP,
+                                &mut keys_down,
+                                &mut keys_pressed,
+                                GamepadState::default(),
+                                &mut positions,
+                                &mut collisions,
+                            )
+                            .unwrap();
+                        black_box(script.drain_commands());
+                    });
+                });
+            }
+        }
+        drop(group);
+    }
+    // Isolate ordinary managed Array indexed access from the host callback and
+    // frame handoff. The same JavaScript source and operation count are used
+    // for both engines; compilation/initialization stays outside the timed loop.
+    for (backend, is_ogma) in [("quickjs", false), ("ogma", true)] {
+        let mut group = c.benchmark_group(format!("managed_array_{backend}"));
+        group.warm_up_time(Duration::from_secs(1));
+        group.measurement_time(Duration::from_secs(2));
+        group.sample_size(30);
+
+        for element_count in [16_u32, 64, 256, 1024] {
+            for (operation, write_elements) in [("indexed_read", false), ("indexed_write", true)] {
+                let source = managed_array_source(element_count, write_elements);
+                group.throughput(Throughput::Elements(
+                    u64::from(element_count) * u64::from(ARRAY_BENCH_PASSES),
+                ));
+
+                if is_ogma {
+                    let mut script = OgmaScriptEngine::from_source(&source, audio_queue()).unwrap();
+                    script.initialize().unwrap();
+                    group.bench_function(BenchmarkId::new(operation, element_count), |b| {
+                        b.iter(|| script.update().unwrap());
+                    });
+                } else {
+                    let script = ScriptEngine::from_source(&source, audio_queue()).unwrap();
+                    script.initialize().unwrap();
+                    group.bench_function(BenchmarkId::new(operation, element_count), |b| {
+                        b.iter(|| script.update().unwrap());
+                    });
+                }
+            }
+        }
+        drop(group);
+    }
+
+    // Measure the public Runtime Heap API without VM dispatch, bytecode
+    // execution, host callback or game-state lookup. Dense and sparse paths
+    // are separate because they use distinct managed representations.
+    for (storage, first_index) in [("dense", 0_u32), ("sparse", 1024_u32)] {
+        let mut group = c.benchmark_group(format!("managed_array_heap_{storage}"));
+        group.warm_up_time(Duration::from_secs(1));
+        group.measurement_time(Duration::from_secs(2));
+        group.sample_size(30);
+
+        for element_count in [16_u32, 64, 256, 1024] {
+            let mut heap = Heap::new(HeapConfig::default()).unwrap();
+            let scope = heap.open_scope().unwrap();
+            let array = heap.allocate_array().unwrap();
+            heap.scope_root(scope, array).unwrap();
+            for offset in 0..element_count {
+                heap.write_array_element(
+                    array,
+                    first_index + offset,
+                    Value::number(f64::from(offset)),
+                )
+                .unwrap();
+            }
+
+            group.throughput(Throughput::Elements(
+                u64::from(element_count) * u64::from(ARRAY_BENCH_PASSES),
+            ));
+            group.bench_function(BenchmarkId::new("indexed_read", element_count), |b| {
+                b.iter(|| {
+                    let mut checksum = 0.0;
+                    for _ in 0..ARRAY_BENCH_PASSES {
+                        for offset in 0..element_count {
+                            checksum += heap
+                                .read_array_element(array, first_index + offset)
+                                .unwrap()
+                                .as_number()
+                                .unwrap();
+                        }
+                    }
+                    black_box(checksum);
+                });
+            });
+            group.bench_function(BenchmarkId::new("indexed_write", element_count), |b| {
+                b.iter(|| {
+                    for pass in 0..ARRAY_BENCH_PASSES {
+                        for offset in 0..element_count {
+                            heap.write_array_element(
+                                array,
+                                first_index + offset,
+                                Value::number(f64::from(offset + pass)),
+                            )
+                            .unwrap();
+                        }
+                    }
+                });
+            });
+            heap.close_scope(scope).unwrap();
+        }
+        drop(group);
+    }
+
+    // Compare the guarded dynamic element APIs against the previous generic
+    // ToPropertyKey + property get/set sequence at the Heap boundary. This
+    // isolates the key-formatting/interning and generic lookup cost from VM
+    // dispatch, script loops and host callbacks. Dense and sparse Arrays stay
+    // separate so dictionary lookup costs remain visible.
+    for (storage, first_index) in [("dense", 0_u32), ("sparse", 1024_u32)] {
+        let mut group = c.benchmark_group(format!("managed_array_element_api_{storage}"));
+        group.warm_up_time(Duration::from_secs(1));
+        group.measurement_time(Duration::from_secs(2));
+        group.sample_size(30);
+
+        for element_count in [16_u32, 64, 256, 1024] {
+            let mut heap = Heap::new(HeapConfig::default()).unwrap();
+            let scope = heap.open_scope().unwrap();
+            let array = heap.allocate_array().unwrap();
+            heap.scope_root(scope, array).unwrap();
+            for offset in 0..element_count {
+                heap.write_array_element(
+                    array,
+                    first_index + offset,
+                    Value::number(f64::from(offset)),
+                )
+                .unwrap();
+            }
+            group.throughput(Throughput::Elements(
+                u64::from(element_count) * u64::from(ARRAY_BENCH_PASSES),
+            ));
+
+            group.bench_function(BenchmarkId::new("fast_get", element_count), |b| {
+                b.iter(|| {
+                    let mut checksum = 0.0;
+                    for _ in 0..ARRAY_BENCH_PASSES {
+                        for offset in 0..element_count {
+                            checksum += heap
+                                .get_element(array, Value::number(f64::from(first_index + offset)))
+                                .unwrap()
+                                .as_number()
+                                .unwrap();
+                        }
+                    }
+                    black_box(checksum);
+                });
+            });
+            group.bench_function(BenchmarkId::new("generic_get", element_count), |b| {
+                b.iter(|| {
+                    let mut checksum = 0.0;
+                    for _ in 0..ARRAY_BENCH_PASSES {
+                        for offset in 0..element_count {
+                            let key = heap
+                                .to_property_key(Value::number(f64::from(first_index + offset)))
+                                .unwrap();
+                            checksum += heap.get_property(array, key).unwrap().as_number().unwrap();
+                        }
+                    }
+                    black_box(checksum);
+                });
+            });
+            group.bench_function(BenchmarkId::new("fast_set", element_count), |b| {
+                b.iter(|| {
+                    for pass in 0..ARRAY_BENCH_PASSES {
+                        for offset in 0..element_count {
+                            heap.set_element(
+                                array,
+                                Value::number(f64::from(first_index + offset)),
+                                Value::number(f64::from(offset + pass)),
+                            )
+                            .unwrap();
+                        }
+                    }
+                });
+            });
+            group.bench_function(BenchmarkId::new("generic_set", element_count), |b| {
+                b.iter(|| {
+                    for pass in 0..ARRAY_BENCH_PASSES {
+                        for offset in 0..element_count {
+                            let key = heap
+                                .to_property_key(Value::number(f64::from(first_index + offset)))
+                                .unwrap();
+                            heap.set_property_or_throw(
+                                array,
+                                key,
+                                Value::number(f64::from(offset + pass)),
+                            )
+                            .unwrap();
+                        }
+                    }
+                });
+            });
+            heap.close_scope(scope).unwrap();
+        }
+        drop(group);
+    }
     let mut quickjs_game_group = c.benchmark_group("gameplay_quickjs");
     quickjs_game_group.warm_up_time(Duration::from_secs(1));
     quickjs_game_group.measurement_time(Duration::from_secs(2));
