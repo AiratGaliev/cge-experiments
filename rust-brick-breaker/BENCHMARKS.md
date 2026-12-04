@@ -335,3 +335,204 @@ These are single-run point estimates, not a statistically controlled ranking; th
 - Multiple transform writes to the same entity are coalesced to the latest value until drain.
 - The dense benchmark velocity keeps all 1024 test bodies awake for 180 fixed steps.
 - Worker-thread mode accepts a valid positive count and rejects zero workers.
+
+## OGM-108 - Managed Array indexed access and host transfer
+
+This section records the managed Array and `engine.entities.readPositions` measurements added for OGM-108. Measurements are CPU-side microbenchmarks on the same Windows machine; they are not whole-game frame-time or FPS results.
+
+### Reproduction and environment
+
+Run from `rust-brick-breaker/`:
+
+    cargo bench --offline --bench runtime --locked -- host_transfer_ --save-baseline ogm108-host-transfer-final-round-1 --noplot
+
+Use `ogm108-host-transfer-final-round-2` and `ogm108-host-transfer-final-round-3` for the two subsequent independent rounds. The managed Array VM, direct indexed Heap and fast-vs-generic element API groups use the same Criterion configuration and four sizes (16, 64, 256, 1024). The benchmark source is `benches/runtime.rs`; the host callback implementation remains unchanged in `src/scripting.rs`.
+
+| Item | OGM-108 value |
+|---|---|
+| OS | Windows 11 IoT Enterprise LTSC, build 26100 |
+| CPU | AMD Ryzen 5 5600H with Radeon Graphics, 6 cores / 12 logical processors |
+| Rust target | `x86_64-pc-windows-msvc` |
+| Rust compiler | `rustc 1.100.0 (0ef1bc386 2026-11-09)` |
+| Cargo | `cargo 1.100.0 (3acc79c0c 2026-11-05)` |
+| Criterion | 0.8.2 |
+| Profile / settings | Optimized; 1 s warm-up; 2 s measurement target; 30 samples per round |
+| Ogma base commit | `2894eb912434f57f9ec9005fa81925ebdc231769` (`origin/dev` at branch creation) |
+| CGE base commit | `82c4ed45b9405c2ad7b153850be14f68c4dea3ae` (`origin/dev` at branch creation) |
+
+For host-transfer and JS-level comparisons, the displayed mean is the arithmetic mean of the three round-specific point estimates. The outer 95% CI is the minimum lower bound and maximum upper bound across the three individual Criterion 95% CIs; it is **not** a pooled confidence interval. p50/p95/p99 are calculated from the 90 normalized Criterion sample means (30 per round, elapsed sample time divided by that sample's iteration count). They describe batch-mean observations, not individual invocation traces. Direct `read_array_element` / `write_array_element` figures below are from one 30-sample round. The dynamic fast-vs-generic element API comparison has three 30-sample rounds per case.
+
+### Isolated host transfer
+
+`host_transfer_*` executes one `engine.entities.readPositions(ids, output)` call in the update hook. The JS code does not scan/sum the output array and does not call the input or time APIs. The measured update still includes lifecycle dispatch, the host-call boundary, input ID reads, state lookup, output writes and frame handoff. Throughput is entity positions per update.
+
+| Entities | QuickJS mean (µs) | QuickJS p50 / p95 / p99 (µs) | Ogma mean (µs) | Ogma p50 / p95 / p99 (µs) | Ogma / QuickJS |
+|---:|---:|---:|---:|---:|---:|
+| 16 | 2.359 | 2.257 / 3.058 / 3.843 | 218.552 | 206.852 / 272.874 / 320.936 | 92.6× |
+| 64 | 7.443 | 7.303 / 8.749 / 9.174 | 223.244 | 212.130 / 276.556 / 316.405 | 30.0× |
+| 256 | 28.911 | 28.368 / 33.705 / 41.212 | 254.740 | 247.114 / 317.263 / 407.895 | 8.8× |
+| 1024 | 116.113 | 112.479 / 140.608 / 165.626 | 385.822 | 371.526 / 465.634 / 538.577 | 3.3× |
+
+| Entities | QuickJS outer 95% CI (µs) | Ogma outer 95% CI (µs) |
+|---:|---:|---:|
+| 16 | 2.171–2.761 | 199.295–251.494 |
+| 64 | 7.137–7.827 | 205.640–258.541 |
+| 256 | 27.065–32.294 | 232.767–300.621 |
+| 1024 | 107.165–135.161 | 363.124–410.936 |
+
+The fixed cost of the Ogma update/host path dominates at small batches: the absolute time grows much more slowly than entity count, so the ratio to QuickJS narrows as the batch grows. These results are not a direct comparison with the older `host_api_*` workload, which also sums every output element and makes eight input checks plus a time call.
+
+### JavaScript-level computed Array access
+
+`managed_array_ogma` and `managed_array_quickjs` run identical JavaScript update source with indexed reads or indexed writes over pre-populated ordinary Arrays. Each update performs four passes over the selected size. The table compares one pre-change Ogma round with the mean of three independent rounds after both the dense/sparse representation and the single-lookup VM fast path were in place. This is a before/after point-estimate comparison, not a multi-round paired experiment.
+
+| Operation | Elements | Before (ms) | Final mean (ms) | Improvement | p50 / p95 / p99 final (ms) | Outer 95% CI final (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| Read | 16 | 11.274 | 9.175 | 18.62% faster | 8.881 / 10.841 / 11.492 | 8.849–9.534 |
+| Read | 64 | 39.447 | 34.895 | 11.54% faster | 33.147 / 42.886 / 48.802 | 32.766–38.240 |
+| Read | 256 | 156.091 | 131.719 | 15.61% faster | 129.450 / 144.694 / 174.816 | 127.667–140.153 |
+| Read | 1024 | 719.392 | 542.147 | 24.64% faster | 524.902 / 629.811 / 688.477 | 517.525–573.184 |
+| Write | 16 | 11.201 | 8.671 | 22.59% faster | 8.464 / 9.996 / 11.767 | 8.293–9.320 |
+| Write | 64 | 37.920 | 32.468 | 14.38% faster | 31.867 / 36.446 / 38.290 | 31.459–34.263 |
+| Write | 256 | 152.072 | 130.115 | 14.44% faster | 125.088 / 152.808 / 176.035 | 124.161–142.375 |
+| Write | 1024 | 649.447 | 532.041 | 18.08% faster | 507.873 / 626.961 / 646.054 | 498.245–578.183 |
+
+QuickJS was measured in one final round. Its means at 16 / 64 / 256 / 1024 elements were 5.980 / 22.671 / 86.910 / 419.719 µs for reads and 7.698 / 28.499 / 130.653 / 441.269 µs for writes. Against the final Ogma means above, the remaining JS-level gap is approximately 996×–1,539×. The benchmark includes the VM's loop, arithmetic and property operations; it does not isolate a single GetElement/SetElement instruction. Do not interpret this gap as the cost of the Array storage representation alone.
+
+The additional single-lookup fast path was measured in three new independent rounds. Compared with the preceding three-round optimized result, it improved all eight read/write-size combinations by 1.94%–9.30%. This supports retaining the helper as a measured follow-up optimization; the end-to-end absolute improvement relative to the original pre-change run is shown in the table above. The per-round sample files are named `ogm108-array-fastpath-round-1` through `ogm108-array-fastpath-round-3` under Criterion's output directory.
+### Direct Runtime Heap Array access
+
+`managed_array_heap_dense` and `managed_array_heap_sparse` call the public `Heap::read_array_element` / `Heap::write_array_element` API directly, without VM dispatch, bytecode execution, host callbacks or game-state lookup. Each Criterion iteration performs four passes over N elements. The array is initialized and rooted before timing. Sparse runs store the same N elements starting at index 1024, exercising the sparse representation. Each cell below reports one independent 30-sample round; values are per four-pass Criterion iteration.
+
+**Read:**
+
+| Elements | Dense mean µs (95% CI) | Dense p50 / p95 / p99 µs | Sparse mean µs (95% CI) | Sparse p50 / p95 / p99 µs |
+|---:|---:|---:|---:|---:|
+| 16 | 0.791 (0.770–0.811) | 0.801 / 0.867 / 0.905 | 1.050 (1.021–1.080) | 1.038 / 1.197 / 1.220 |
+| 64 | 3.293 (3.204–3.380) | 3.311 / 3.679 / 3.714 | 5.107 (4.966–5.262) | 5.090 / 5.977 / 6.116 |
+| 256 | 12.885 (12.474–13.289) | 13.106 / 14.662 / 15.095 | 22.837 (22.294–23.428) | 22.297 / 25.865 / 26.749 |
+| 1024 | 50.363 (48.685–52.071) | 52.131 / 57.640 / 59.413 | 105.148 (102.432–108.148) | 102.553 / 119.155 / 126.687 |
+
+**Write:**
+
+| Elements | Dense mean µs (95% CI) | Dense p50 / p95 / p99 µs | Sparse mean µs (95% CI) | Sparse p50 / p95 / p99 µs |
+|---:|---:|---:|---:|---:|
+| 16 | 1.404 (1.376–1.437) | 1.369 / 1.549 / 1.675 | 1.823 (1.779–1.882) | 1.771 / 2.029 / 2.330 |
+| 64 | 6.237 (5.981–6.598) | 6.030 / 7.138 / 9.554 | 8.913 (8.803–9.038) | 8.785 / 9.376 / 9.898 |
+| 256 | 22.882 (22.394–23.451) | 22.498 / 25.889 / 27.201 | 45.037 (43.247–47.126) | 43.651 / 52.117 / 61.744 |
+| 1024 | 100.577 (92.187–113.656) | 91.923 / 125.339 / 220.709 | 191.882 (188.706–195.798) | 188.469 / 216.880 / 224.213 |
+
+The direct Heap results are far below the compiled-JavaScript update measurements, especially at 1024 elements. That establishes that the remaining JS-level cost is above the direct Heap API boundary, but does not identify the exact share attributable to instruction dispatch, register access, loop execution or other VM work. A dedicated profiler/instrumentation pass is still needed to separate those costs. The sparse representation is predictably more expensive than dense storage because it uses ordered sparse lookup.
+
+### Dynamic element API versus generic property path
+
+`managed_array_element_api_dense` and `managed_array_element_api_sparse` compare the new `Heap::get_element` / `Heap::set_element` fast paths with the previous dynamic-property sequence at the Heap boundary. The generic read path is `to_property_key(Value::number(index))` followed by `get_property`; the generic write path is the same conversion followed by `set_property_or_throw`. Both paths operate on the same initialized, rooted Array and execute four passes per Criterion iteration. This isolates the cost of numeric key conversion/interning plus generic property resolution from VM dispatch, JS loop execution and host callbacks. It does not recreate the original pre-change Array storage representation; the earlier JS-level before/after table remains the source for end-to-end change versus the original implementation.
+
+Each row below is the arithmetic mean of three independent Criterion rounds (30 samples per round). Times are per four-pass iteration. Ratios are `generic / fast`.
+
+**Dense elements (indices 0..N-1):**
+
+| Elements | Fast get (us) | Generic get (us) | Read speedup | Fast set (us) | Generic set (us) | Write speedup |
+|---:|---:|---:|---:|---:|---:|---:|
+| 16 | 1.769 | 8.813 | 4.98x | 2.619 | 10.522 | 4.02x |
+| 64 | 7.080 | 57.629 | 8.14x | 10.294 | 63.695 | 6.19x |
+| 256 | 28.098 | 528.490 | 18.81x | 40.841 | 563.807 | 13.80x |
+| 1024 | 116.387 | 7052.179 | 60.59x | 162.977 | 7093.473 | 43.52x |
+
+**Sparse elements (indices 1024..1024+N-1):**
+
+| Elements | Fast get (us) | Generic get (us) | Read speedup | Fast set (us) | Generic set (us) | Write speedup |
+|---:|---:|---:|---:|---:|---:|---:|
+| 16 | 2.004 | 11.833 | 5.91x | 2.937 | 14.041 | 4.78x |
+| 64 | 7.761 | 87.000 | 11.21x | 13.479 | 90.899 | 6.74x |
+| 256 | 33.853 | 731.009 | 21.59x | 60.571 | 752.669 | 12.43x |
+| 1024 | 145.877 | 8926.523 | 61.19x | 261.339 | 8622.524 | 32.99x |
+
+**p50 / p95 / p99 from all 90 normalized sample means (us):**
+
+| Storage | Operation | Elements | Fast p50 / p95 / p99 | Generic p50 / p95 / p99 |
+|---|---|---:|---:|---:|
+| Dense | Read | 16 | 1.737 / 1.885 / 1.914 | 8.491 / 10.494 / 11.492 |
+| Dense | Read | 64 | 7.075 / 7.467 / 7.658 | 56.469 / 64.698 / 69.197 |
+| Dense | Read | 256 | 27.653 / 30.008 / 30.638 | 519.683 / 584.815 / 636.579 |
+| Dense | Read | 1024 | 115.189 / 130.648 / 144.197 | 6601.858 / 9006.459 / 10837.940 |
+| Dense | Write | 16 | 2.593 / 2.987 / 3.424 | 10.249 / 12.747 / 13.312 |
+| Dense | Write | 64 | 10.342 / 11.184 / 11.714 | 61.681 / 78.224 / 83.521 |
+| Dense | Write | 256 | 40.767 / 43.923 / 46.489 | 546.576 / 674.578 / 797.664 |
+| Dense | Write | 1024 | 164.361 / 178.133 / 183.901 | 6586.719 / 10253.559 / 13090.241 |
+| Sparse | Read | 16 | 1.893 / 2.675 / 2.956 | 11.562 / 13.634 / 15.202 |
+| Sparse | Read | 64 | 7.629 / 8.685 / 9.134 | 81.255 / 113.170 / 137.567 |
+| Sparse | Read | 256 | 33.057 / 39.652 / 44.635 | 705.103 / 854.822 / 977.903 |
+| Sparse | Read | 1024 | 139.914 / 189.890 / 209.649 | 8617.713 / 10645.023 / 11603.593 |
+| Sparse | Write | 16 | 2.924 / 3.232 / 3.442 | 13.550 / 16.690 / 19.087 |
+| Sparse | Write | 64 | 13.256 / 14.982 / 18.199 | 88.010 / 104.427 / 116.800 |
+| Sparse | Write | 256 | 59.348 / 67.841 / 76.356 | 723.505 / 915.477 / 1162.922 |
+| Sparse | Write | 1024 | 260.449 / 282.925 / 293.516 | 8513.800 / 9192.911 / 11336.703 |
+
+**Outer span of the three per-round 95% Criterion confidence intervals (us):**
+
+| Storage | Operation | Elements | Fast outer 95% CI | Generic outer 95% CI |
+|---|---|---:|---:|---:|
+| Dense | Read | 16 | 1.731-1.817 | 8.221-9.505 |
+| Dense | Read | 64 | 6.939-7.220 | 55.268-61.025 |
+| Dense | Read | 256 | 27.420-29.039 | 518.429-552.039 |
+| Dense | Read | 1024 | 110.941-127.024 | 6409.716-8078.746 |
+| Dense | Write | 16 | 2.512-2.734 | 10.124-11.015 |
+| Dense | Write | 64 | 10.055-10.556 | 60.734-69.901 |
+| Dense | Write | 256 | 40.006-41.919 | 540.720-601.910 |
+| Dense | Write | 1024 | 157.652-171.030 | 6426.225-8671.845 |
+| Sparse | Read | 16 | 1.815-2.313 | 11.214-12.504 |
+| Sparse | Read | 64 | 7.534-8.004 | 78.524-101.144 |
+| Sparse | Read | 256 | 31.549-37.208 | 694.969-774.632 |
+| Sparse | Read | 1024 | 138.176-154.851 | 8307.214-9539.623 |
+| Sparse | Write | 16 | 2.859-3.026 | 13.175-15.025 |
+| Sparse | Write | 64 | 12.950-14.444 | 85.024-96.576 |
+| Sparse | Write | 256 | 58.074-64.194 | 724.782-827.977 |
+| Sparse | Write | 1024 | 251.641-273.263 | 8405.690-9029.250 |
+
+The p50/p95/p99 values describe the 90 normalized Criterion sample means, not 90 individual JavaScript invocations. The outer 95% CI is the minimum lower bound and maximum upper bound across the three separate round CIs; it is not a pooled interval. Generic-path tails/outliers rise at larger sizes, consistent with repeated number-to-property-key conversion and atom-table lookup. The speedup therefore measures the combined benefit of skipping key materialization and generic property resolution on the current dense/sparse storage. It does not separate the individual cost of formatting, atom interning and descriptor lookup.
+
+The exact benchmark command for each independent round is:
+
+    cargo bench --offline --bench runtime --locked -- managed_array_element_api_ --save-baseline ogm108-element-api-round-1 --noplot
+
+Use the same command with `round-2` and `round-3` for the remaining runs.
+### Allocation count: dynamic indexed API versus generic property path
+
+`benches/array_allocations.rs` is a separate optimized executable with a counting wrapper over `System`. It is deliberately not part of the Criterion latency harness, so allocator instrumentation does not perturb the timing results. Counting is enabled only around the operation loops. The Array is initialized and rooted before measurement, and numeric property atoms are pre-interned before counting. Each case executes 128 passes. These are allocation counts, not latency measurements.
+
+| Storage | Operation | Elements | Accesses | Fast allocations / frees | Generic allocations / frees | Generic allocated bytes / access |
+|---|---|---:|---:|---:|---:|---:|
+| Dense | Read | 16 | 2,048 | 0 / 0 | 2,048 / 2,048 | 7.563 B |
+| Dense | Read | 64 | 8,192 | 0 / 0 | 8,192 / 8,192 | 7.891 B |
+| Dense | Read | 256 | 32,768 | 0 / 0 | 32,768 / 32,768 | 7.973 B |
+| Dense | Read | 1024 | 131,072 | 0 / 0 | 131,072 / 131,072 | 7.993 B |
+| Dense | Write | 16 | 2,048 | 0 / 0 | 2,048 / 2,048 | 7.563 B |
+| Dense | Write | 64 | 8,192 | 0 / 0 | 8,192 / 8,192 | 7.891 B |
+| Dense | Write | 256 | 32,768 | 0 / 0 | 32,768 / 32,768 | 7.973 B |
+| Dense | Write | 1024 | 131,072 | 0 / 0 | 131,072 / 131,072 | 7.993 B |
+| Sparse | Read | 16 | 2,048 | 0 / 0 | 2,048 / 2,048 | 8.000 B |
+| Sparse | Read | 64 | 8,192 | 0 / 0 | 8,192 / 8,192 | 8.000 B |
+| Sparse | Read | 256 | 32,768 | 0 / 0 | 32,768 / 32,768 | 8.000 B |
+| Sparse | Read | 1024 | 131,072 | 0 / 0 | 131,072 / 131,072 | 8.000 B |
+| Sparse | Write | 16 | 2,048 | 0 / 0 | 2,048 / 2,048 | 8.000 B |
+| Sparse | Write | 64 | 8,192 | 0 / 0 | 8,192 / 8,192 | 8.000 B |
+| Sparse | Write | 256 | 32,768 | 0 / 0 | 32,768 / 32,768 | 8.000 B |
+| Sparse | Write | 1024 | 131,072 | 0 / 0 | 131,072 / 131,072 | 8.000 B |
+
+The measured generic sequence therefore performs one transient allocation and release for every numeric indexed access, despite reusing already-interned property atoms. The fast `get_element` / `set_element` path performs no allocation in any tested dense or sparse case. The byte figures are allocator-requested bytes accumulated by the wrapper, normalized by the number of accesses; they are target/build-specific and must not be generalized to other allocators or architectures. Heap growth during setup and atom-table first-use allocations are intentionally excluded.
+
+Reproduce with:
+
+    cargo bench --offline --bench array_allocations --locked
+### Interpretation and limitations
+
+* The managed Array representation and guarded VM paths reduce the measured JS-level read/write workload by approximately 7–17% relative to the recorded single pre-change round. This is a real but limited improvement; the remaining QuickJS gap is substantial.
+* The isolated `readPositions` path is hundreds of microseconds in Ogma, not tens of milliseconds. Much of the older host benchmark's time is outside the callback itself, consistent with the slow JS-level Array traversal around the transfer.
+* The dynamic Heap API comparison shows that bypassing numeric `ToPropertyKey` conversion plus generic property lookup is worth 4.0-61.2x at the Heap boundary in the tested synthetic indexed workload. The remaining JS-level cost is still much larger than direct Heap cost, so VM dispatch, register access and script-loop overhead require a dedicated profiler before any further optimization is selected.
+* Bulk slice/borrowed-buffer API experiments were discarded: the measured results did not show a consistent advantage over the optimized indexed path at all tested sizes, and no additional public buffer ownership contract is justified by current evidence.
+* Allocation counts were collected in the separate optimized `array_allocations` executable. The guarded fast get/set paths allocate zero times across all dense/sparse sizes; the generic numeric-key path performs one temporary allocation and free per access after atom-table warm-up (about 7.56–8.00 requested bytes per access on this Windows target). This allocation counter is not mixed into Criterion timing runs.
+* A CPU sampling flamegraph has not been collected. WPR ETW capture was attempted with `wpr -start CPU -filemode`, but Windows rejected the profile start with `0xC5585011` ("Failed to enable the policy to profile system performance"); no ETL trace was produced. The fast-vs-generic Heap benchmarks isolate the combined key-conversion/interning/property-resolution path, but they do not partition VM dispatch, register access and JS loop overhead. A sampling profiler with the required Windows profiling policy/privilege is the next diagnostic step if reducing the remaining QuickJS gap is a follow-up goal.
+* No whole-game FPS claim is made. The measurements exclude physics stepping, ECS synchronization, rendering and presentation.
+
+The raw Criterion `sample.json` and `estimates.json` files are retained under `target/criterion/` and are not committed. The allocation probe writes only aggregate counters to stdout and does not persist raw per-access records. Gnuplot is unavailable on this machine; Criterion used its Plotters backend.
