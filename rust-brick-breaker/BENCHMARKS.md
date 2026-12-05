@@ -536,3 +536,148 @@ Reproduce with:
 * No whole-game FPS claim is made. The measurements exclude physics stepping, ECS synchronization, rendering and presentation.
 
 The raw Criterion `sample.json` and `estimates.json` files are retained under `target/criterion/` and are not committed. The allocation probe writes only aggregate counters to stdout and does not persist raw per-access records. Gnuplot is unavailable on this machine; Criterion used its Plotters backend.
+
+## OGM-109 - Portable interpreter dispatch and lifecycle overhead
+
+This section records the final OGM-109 comparison after the fixed-root VM implementation and the follow-up HeapSlot allocation-retry fix. Interpreter/runtime implementation is in the sibling `ogma` repository; all benchmark targets and this report are in `cge-experiments/rust-brick-breaker`. The pinned OGM-100 JavaScript input and host adapter were not changed.
+
+### Reproduction and measurement rules
+
+Run from `rust-brick-breaker/` in this repository with the sibling `ogma` checkout available at its Cargo path dependency.
+
+```powershell
+cargo check --bench portable_interpreter --locked --offline
+cargo bench --bench portable_interpreter --locked --offline -- --test --noplot
+cargo bench --bench runtime --locked --offline -- --test --noplot ''noop_hook_update|brick_breaker_steady_update''
+
+# Final OGM-109 consumer rounds (after the HeapSlot GC retry fix)
+cargo bench --bench runtime --locked --offline -- --save-baseline ogm109-final-consumer-round-1 --noplot ''noop_hook_update|brick_breaker_steady_update''
+cargo bench --bench runtime --locked --offline -- --save-baseline ogm109-final-consumer-round-2 --noplot ''noop_hook_update|brick_breaker_steady_update''
+cargo bench --bench runtime --locked --offline -- --save-baseline ogm109-final-consumer-round-3 --noplot ''noop_hook_update|brick_breaker_steady_update''
+
+# Final direct portable-interpreter rounds
+cargo bench --bench portable_interpreter --locked --offline -- --save-baseline ogm109-final-micro-round-1 --noplot
+cargo bench --bench portable_interpreter --locked --offline -- --save-baseline ogm109-final-micro-round-2 --noplot
+cargo bench --bench portable_interpreter --locked --offline -- --save-baseline ogm109-final-micro-round-3 --noplot
+
+# Final startup/compiler/host-batch coverage
+cargo bench --bench runtime --locked --offline -- --save-baseline ogm109-final-phase-round-1 --noplot ''scripting_ogma/context_create_compile_load_and_evaluate|ogma_compile/brick_breaker_parse_compile_verify|host_api_ogma/batch_read_positions''
+cargo bench --bench runtime --locked --offline -- --save-baseline ogm109-final-phase-round-2 --noplot ''scripting_ogma/context_create_compile_load_and_evaluate|ogma_compile/brick_breaker_parse_compile_verify|host_api_ogma/batch_read_positions''
+cargo bench --bench runtime --locked --offline -- --save-baseline ogm109-final-phase-round-3 --noplot ''scripting_ogma/context_create_compile_load_and_evaluate|ogma_compile/brick_breaker_parse_compile_verify|host_api_ogma/batch_read_positions''
+```
+
+Each Criterion round uses a 1 s warm-up, 2 s measurement target and 30 samples (some larger cases automatically took longer to complete the requested samples). The portable-interpreter harness calls an already loaded `ExecutableModule`; parsing, compilation, artifact verification and module loading are outside the timed section. Invocations are timed in batches of eight. The fixture explicitly runs GC between batches every 64 calls, outside the timed interval, to keep the long-lived fixture heap usable without allowing the pre-change implementation to exhaust it. These numbers measure invocation/dispatch latency under a live fixture, not latency including explicit GC pauses.
+
+For each table row, before/after means are the arithmetic means of the three round-specific Criterion point estimates. The outer 95% CI is the minimum lower bound to maximum upper bound across those three round CIs; it is not a pooled confidence interval. p50/p95/p99 are calculated from the 90 normalized Criterion sample means (30 per round, elapsed sample time divided by that sample''s iteration count). They describe batch-mean observations, not individual invocation traces. Raw `sample.json` and `estimates.json` are in the ignored `target/criterion/` directory and are not committed.
+
+### Consumer benchmark - pinned OGM-100 workload
+
+| Workload | Before mean (us) | Final after mean (us) | Speedup | Before outer 95% CI (us) | Final after outer 95% CI (us) | After p50 / p95 / p99 (us) |
+|---|---:|---:|---:|---:|---:|---:|
+| Ogma no-op lifecycle update | 151.390 | 14.460 | 10.47x | 144.215-164.149 | 12.333-17.247 | 12.392 / 26.159 / 55.783 |
+| Ogma Brick Breaker steady update | 611.826 | 52.442 | 11.67x | 583.698-662.669 | 44.954-61.236 | 46.286 / 80.148 / 104.196 |
+| QuickJS no-op lifecycle update (control) | 0.150 | 0.143 | 1.04x | 0.144-0.156 | 0.139-0.150 | 0.141 / 0.181 / 0.196 |
+| QuickJS Brick Breaker steady update (control) | 0.868 | 0.867 | 1.00x | 0.841-0.893 | 0.825-0.932 | 0.845 / 1.030 / 1.106 |
+
+Across three independent runs, the two Ogma consumer cases improved by approximately 90.4% and 91.4%. The two QuickJS control cases remained effectively unchanged. Final Ogma is still roughly 101x slower than QuickJS on the no-op hook and 60x slower on this Brick Breaker update. OGM-109 closes a substantial portion of the measured gap; it does not establish QuickJS parity or general JavaScript performance.
+
+### Direct portable-interpreter microbenchmarks
+
+| Benchmark | Before mean (us) | Final after mean (us) | Speedup | Before outer 95% CI (us) | Final after outer 95% CI (us) | After p50 / p95 / p99 (us) |
+|---|---:|---:|---:|---:|---:|---:|
+| Cached callable no-op | 6.150 | 2.871 | 2.14x | 5.935-6.396 | 2.726-3.058 | 2.780 / 3.337 / 3.663 |
+| Entry function no-op | 7.133 | 3.705 | 1.93x | 6.659-7.715 | 3.532-3.972 | 3.528 / 4.123 / 4.750 |
+| Cached lifecycle callable | 6.206 | 2.962 | 2.09x | 5.986-6.482 | 2.796-3.142 | 2.838 / 3.563 / 4.353 |
+| Lifecycle property lookup + call | 6.264 | 2.967 | 2.11x | 5.987-6.697 | 2.852-3.199 | 2.888 / 3.653 / 4.391 |
+| Nested JavaScript call | 61.104 | 8.175 | 7.47x | 58.410-64.462 | 7.825-8.781 | 7.860 / 9.185 / 10.443 |
+| Arithmetic loop / 1 | 167.844 | 9.542 | 17.59x | 158.679-180.857 | 9.153-9.968 | 9.546 / 10.753 / 12.006 |
+| Arithmetic loop / 10 | 812.036 | 21.692 | 37.43x | 772.839-876.159 | 20.726-23.078 | 21.272 / 24.761 / 29.458 |
+| Arithmetic loop / 100 | 7,824.657 | 142.597 | 54.87x | 7,181.221-8,432.216 | 133.260-156.973 | 141.611 / 174.191 / 194.601 |
+| Arithmetic loop / 1,000 | 82,365.543 | 1,349.444 | 61.04x | 71,378.493-101,635.693 | 1,295.405-1,422.214 | 1,327.830 / 1,623.221 / 1,700.203 |
+| Branch loop / 10 | 1,156.651 | 24.601 | 47.02x | 1,078.711-1,295.592 | 23.560-25.791 | 24.333 / 28.663 / 32.972 |
+| Branch loop / 100 | 10,776.599 | 172.104 | 62.62x | 10,084.371-11,731.724 | 165.414-189.568 | 167.455 / 194.054 / 222.922 |
+| Branch loop / 1,000 | 104,469.604 | 1,624.721 | 64.30x | 99,979.760-112,909.222 | 1,535.972-1,732.464 | 1,589.577 / 1,912.355 / 2,031.724 |
+| Ordinary object field read | 31.203 | 5.743 | 5.43x | 28.371-38.003 | 5.496-6.047 | 5.528 / 6.599 / 7.239 |
+| Array index read | 31.060 | 5.479 | 5.67x | 28.693-34.130 | 5.299-5.773 | 5.322 / 5.961 / 6.116 |
+| Registered host callback | 25.849 | 7.556 | 3.42x | 24.151-29.654 | 7.151-8.434 | 7.245 / 8.905 / 11.175 |
+
+The measured direct improvements are broad: roughly 2x for callable setup, 7.5x for nested calls, 5-6x for object/Array reads and 3.4x for a registered host callback. The 1,000-iteration arithmetic and branch cases improved by roughly 61x and 64x. Some synthetic cases still have visibly longer p95/p99 tails than p50; the results should not be read as whole-game frame-time guarantees.
+
+
+### Startup, compiler and large host-batch validation
+
+This is an apples-to-apples A/B against clean base commit `f9a1007` (OGM-108 already included), using the same consumer harness, machine and Release settings. The OGM-109 working tree was temporarily stashed to collect the base rounds, then restored before final verification.
+
+| Workload | Base mean (us) | OGM-109 mean (us) | Base / OGM-109 | Base outer 95% CI (us) | OGM-109 outer 95% CI (us) | OGM-109 p50 / p95 / p99 (us) |
+|---|---:|---:|---:|---:|---:|---:|
+| Runtime/Context create + parse/compile/load/evaluate | 7,925.894 | 8,259.424 | 0.96x | 7,590.481-8,279.661 | 7,151.542-9,818.921 | 8,233.312 / 10,953.111 / 12,124.291 |
+| Brick Breaker parse + compile + verify | 58,714.947 | 59,682.657 | 0.98x | 55,490.436-61,941.559 | 53,016.805-71,982.778 | 55,152.825 / 78,544.900 / 81,212.506 |
+| Host batch, 16 positions | 6,695.002 | 226.829 | 29.52x | 6,471.725-6,964.573 | 194.391-265.531 | 202.429 / 336.267 / 413.022 |
+| Host batch, 64 positions | 20,886.113 | 577.389 | 36.17x | 19,989.392-22,258.459 | 499.828-717.902 | 506.867 / 926.813 / 1,295.494 |
+| Host batch, 256 positions | 75,795.772 | 2,331.705 | 32.51x | 72,895.410-80,965.957 | 2,020.279-2,778.153 | 2,052.137 / 3,449.903 / 4,510.844 |
+
+The startup/context and compiler point estimates are 4.2% and 1.6% slower respectively, but their base and OGM-109 outer confidence ranges overlap substantially. These runs do not indicate a material startup/compiler regression. The host-batch results are a clear improvement against the OGM-108 base, and all three sizes now execute under the default Runtime allocation limits without panic. Unlike the earlier comparison to the old OGM-100 report, this phase A/B does not mix in OGM-108 changes.
+
+
+### What changed in the interpreter/runtime
+
+- Each VM frame owns a reusable temporary root scope. Its fixed prefix holds the lexical environment, receiver, function and one slot per register. The VM no longer opens/closes a scope and republishes the entire register file on every bytecode instruction.
+- Register writes update the pre-reserved root slot. Managed values are published directly; token, cell and uninitialized slots are cleared. Per-dispatch scratch roots remain after the fixed prefix and are cleared at instruction boundaries.
+- Temporary-scope roots use compact heap-local `(index, generation)` entries. Heap identity is implicit in the owning Heap; stale generations are still validated when roots are published and traversed.
+- Runtime activation, environment and object-edge vectors reserve capacity before repeated appends. A quota retry may collect only after managed inputs are reachable through an active root provider. Generic `open_scope` and single-value root insertion do not silently collect.
+- Environment construction first roots the parent and managed initial binding values, then reserves scratch capacity, then allocates the environment and mutable binding cells.
+- When the HeapSlot table is full and its next backing allocation would exceed `max_allocation_bytes`, object/function/string and runtime cell allocation paths now collect and retry if there is no reusable slot. String payloads still pass the explicit single-allocation preflight first; genuinely oversized string payloads are rejected without collection.
+- Debugger/source locations are resolved lazily from the retained function image and instruction offset, not on every opcode.
+- Added regressions for scratch-root capacity reuse, fixed roots surviving GC, quota retry with externally rooted inputs, GC recovery from a full HeapSlot table across Object/Array/Function/UTF-16 String/Rust String allocation paths, and 100,000 repeated entry invocations.
+
+### Correctness and benchmark validation
+
+Final-source commands in the `ogma` repository:
+
+```powershell
+cargo test -p ogma-runtime --locked
+cargo test -p ogma-interpreter --locked
+cargo check --workspace --locked
+cargo clippy -p ogma-runtime -p ogma-interpreter --all-targets --locked -- -D warnings
+cargo fmt --all -- --check
+git diff --check
+```
+
+Confirmed final results after the HeapSlot allocation-retry fix: runtime **61 unit tests + 7 doc tests**; interpreter **7 unit tests + 38 integration tests + 3 doc tests**. The 100,000-entry regression passes and verifies all interpreter frame/scope roots are released after invocation. Workspace check and Clippy with warnings denied pass.
+
+Root-slot capacity is charged to the Runtime heap budget while a frame is active; `close_scope` releases the scope vector's charged capacity. The capacity-reuse/close test checks that accounting, and the 100,000-entry regression confirms no active frame or temporary scope remains. A separate process RSS or peak-live-set A/B was not captured, so this work makes no claim that peak process memory decreased.
+
+Final-source benchmark checks in `rust-brick-breaker`:
+
+```powershell
+cargo check --locked --offline
+cargo check --bench portable_interpreter --locked --offline
+cargo bench --bench portable_interpreter --locked --offline -- --test --noplot
+cargo bench --bench runtime --locked --offline -- --test --noplot ''noop_hook_update|brick_breaker_steady_update''
+```
+
+All 15 direct microbench cases and all four selected consumer/control cases pass in Criterion test mode after the allocation fix. In addition, all three final startup/compiler/host-batch phase rounds completed, including the 256-position batch case that previously panicked.
+
+### Dispatch profile evidence and limitations
+
+An LLVM PGO instrumentation run on the fixed-root VM implementation (using the two Ogma consumer cases) showed that `root_frame_values` is absent from the new binary; the VM no longer traverses and republishes the entire register file at each dispatch. The profile uses instrumented IR basic-block counters, not CPU samples or self-time. Counters are workload-frequency evidence only and must not be interpreted as elapsed time.
+
+A Windows CPU sampling trace/flamegraph was not captured: `wpr -start CPU -filemode` failed with `0xC5585011` because the current non-elevated token lacks `SeSystemProfilePrivilege`. The PGO counters support the high-frequency-path analysis but do not replace an ETW sampled profile.
+
+The consumer benchmarks measure script/runtime/host-adapter work, not physics, ECS synchronization, rendering, GPU work, input polling or presentation. No whole-game FPS claim is made. The host-batch historical comparison predates OGM-108 and is deliberately not attributed to OGM-109.
+
+### Environment
+
+| Item | Value |
+|---|---|
+| OS | Windows 11 IoT Enterprise LTSC, build 26100 |
+| CPU | AMD Ryzen 5 5600H with Radeon Graphics, 6 cores / 12 logical processors |
+| Rust target | `x86_64-pc-windows-msvc` |
+| Rust compiler | `rustc 1.100.0 (0ef1bc386 2026-11-09)` |
+| Cargo | `cargo 1.100.0 (3acc79c0c 2026-11-05)` |
+| Criterion | 0.8.2 |
+| Profile/settings | Optimized Release; 1 s warm-up; 2 s measurement target; 30 samples |
+| Ogma base commit | `f9a1007` (`origin/dev` at branch creation) |
+| CGE base commit | `56ed954` (`origin/dev` at branch creation) |
+
+All timings are machine-specific. The benchmark code and report belong to `cge-experiments`; interpreter/runtime implementation belongs to the separate `ogma` repository.

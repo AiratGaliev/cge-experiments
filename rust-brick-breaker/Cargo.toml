@@ -25,10 +25,15 @@ wgpu = "=30.0.1"
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland"] }
 
 [dev-dependencies]
+ogma-interpreter = { path = "../../ogma/crates/ogma-interpreter" }
 criterion = "=0.8.2"
 
 [[bench]]
 name = "runtime"
+harness = false
+
+[[bench]]
+name = "portable_interpreter"
 harness = false
 
 [[bench]]

@@ -1447,6 +1447,7 @@ dependencies = [
  "ogma-compiler",
  "ogma-embedding",
  "ogma-frontend",
+ "ogma-interpreter",
  "ogma-runtime",
  "oxc_allocator",
  "oxijolt",
