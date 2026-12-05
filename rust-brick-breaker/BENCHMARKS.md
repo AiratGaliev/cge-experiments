@@ -627,7 +627,7 @@ The startup/context and compiler point estimates are 4.2% and 1.6% slower respec
 - Runtime activation, environment and object-edge vectors reserve capacity before repeated appends. A quota retry may collect only after managed inputs are reachable through an active root provider. Generic `open_scope` and single-value root insertion do not silently collect.
 - Environment construction first roots the parent and managed initial binding values, then reserves scratch capacity, then allocates the environment and mutable binding cells.
 - When the HeapSlot table is full and its next backing allocation would exceed `max_allocation_bytes`, object/function/string and runtime cell allocation paths now collect and retry if there is no reusable slot. String payloads still pass the explicit single-allocation preflight first; genuinely oversized string payloads are rejected without collection.
-- Debugger/source locations are resolved lazily from the retained function image and instruction offset, not on every opcode.
+- The VM retains the active function image and instruction offset while dispatching; it does not build a full source-location object on every opcode. Report materialization was initially performed once per completed call by default; the follow-up below adds an opt-out for hot consumers that do not inspect `ExecutionReport.last_location`.
 - Added regressions for scratch-root capacity reuse, fixed roots surviving GC, quota retry with externally rooted inputs, GC recovery from a full HeapSlot table across Object/Array/Function/UTF-16 String/Rust String allocation paths, and 100,000 repeated entry invocations.
 
 ### Correctness and benchmark validation
@@ -677,6 +677,54 @@ The most actionable fixed-cost finding is `ExecutionState::report -> FunctionIma
 
 These captures are microbench/consumer script-runtime profiles, not a whole-game profile. They exclude physics stepping, ECS synchronization, rendering, GPU work, input polling and presentation. No whole-game FPS claim is made. The host-batch historical comparison predates OGM-108 and is deliberately not attributed to OGM-109.
 
+
+### Follow-up — opt out of unused report source-location materialization
+
+The CPU sample profiles above identified `ExecutionState::report -> FunctionImage::location` as a large fixed cost. A completed invocation retained only the function image and byte offset during dispatch, but `report()` then resolved the source-map entry, located its source-file descriptor, scanned lexical-scope and variable-location ranges, and cloned all metadata into `ExecutionReport.last_location`. Consumers that inspect only completion paid this cost anyway.
+
+The follow-up adds `ExecutionOptions.capture_last_location` and the corresponding embedding `ExecutionRequest.capture_last_location`. Both default to `true`, preserving the existing public behavior. Setting the option to `false` omits only the report's `last_location` snapshot. It does **not** disable debugger stop/exception location resolution, host callback `HostCallContext::call_site()`, or explicit `ExecutableModule::source_location()` lookups. Regression tests exercise all three contracts with report capture disabled.
+
+The Brick Breaker `OgmaScriptEngine::call_hook()` consumer now disables report location capture because it forwards only `report.completion` to its completion handler. The one-time top-level Program evaluation still uses the default diagnostic report.
+
+#### Paired no-op microbenchmark
+
+Three independent Criterion rounds measured the same loaded callable with default report capture and with `capture_last_location = false` in one benchmark harness. Each round used 1 s warm-up, 2 s measurement target and 30 samples.
+
+| Variant | Round 1 point estimate (us) | Round 2 (us) | Round 3 (us) | Mean of round estimates (us) | Outer 95% CI (us) |
+|---|---:|---:|---:|---:|---:|
+| Default — include `last_location` | 3.2380 | 3.0944 | 3.2409 | 3.1911 | 2.9918–3.4089 |
+| Skip report `last_location` | 0.9902 | 1.4743 | 1.0556 | 1.1734 | 0.9519–1.6489 |
+
+The point-estimate ratio is approximately **2.72x** in favor of skipping report location materialization. The outer intervals do not overlap across these three runs. Round 2 of the opt-out variant was noisier than the other rounds; the table therefore preserves all three estimates rather than dropping the slow round.
+
+Reproduce from `rust-brick-breaker/`:
+
+```powershell
+cargo bench --bench portable_interpreter --locked --offline -- --save-baseline ogm109-report-location-micro-r1 --noplot cached_callable_noop
+cargo bench --bench portable_interpreter --locked --offline -- --save-baseline ogm109-report-location-micro-r2 --noplot cached_callable_noop
+cargo bench --bench portable_interpreter --locked --offline -- --save-baseline ogm109-report-location-micro-r3 --noplot cached_callable_noop
+```
+
+#### Consumer validation
+
+The actual `OgmaScriptEngine::call_hook()` path was benchmarked in three independent rounds with the new setting enabled. QuickJS controls were measured in the same run. The previous OGM-109 final consumer means are included as a reference, but these new rounds are not a paired clean-base A/B; their confidence ranges overlap the previous results.
+
+| Workload | Round 1 (us) | Round 2 (us) | Round 3 (us) | Mean (us) | Outer 95% CI (us) | Previous OGM-109 mean (us) |
+|---|---:|---:|---:|---:|---:|---:|
+| Ogma no-op lifecycle hook | 14.112 | 12.730 | 12.712 | 13.185 | 10.830–16.252 | 14.460 |
+| QuickJS no-op lifecycle hook (control) | 0.1603 | 0.1557 | 0.1528 | 0.1563 | 0.1476–0.1660 | 0.143 |
+| Ogma Brick Breaker steady update | 54.344 | 58.237 | 49.078 | 53.886 | 42.840–66.166 | 52.442 |
+| QuickJS Brick Breaker steady update (control) | 0.9427 | 1.1205 | 0.8792 | 0.9808 | 0.8405–1.1847 | 0.867 |
+
+The consumer measurements do not establish a statistically reliable end-to-end speedup or regression relative to the previous OGM-109 runs: the intervals overlap substantially, and some rounds show elevated sample variance. The paired microbenchmark isolates the report-materialization cost more directly. These results do not imply whole-game FPS or frame-budget guarantees.
+
+Reproduce from `rust-brick-breaker/`:
+
+```powershell
+cargo bench --bench runtime --locked --offline -- --save-baseline ogm109-report-location-consumer-r1 --noplot "noop_hook_update|brick_breaker_steady_update"
+cargo bench --bench runtime --locked --offline -- --save-baseline ogm109-report-location-consumer-r2 --noplot "noop_hook_update|brick_breaker_steady_update"
+cargo bench --bench runtime --locked --offline -- --save-baseline ogm109-report-location-consumer-r3 --noplot "noop_hook_update|brick_breaker_steady_update"
+```
 
 ### Environment
 

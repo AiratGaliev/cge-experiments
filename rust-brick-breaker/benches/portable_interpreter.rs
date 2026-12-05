@@ -318,6 +318,15 @@ fn bench_invocation_stages(c: &mut Criterion) {
             })
         });
     });
+    benchmarks.bench_function("cached_callable_noop_without_last_location", |b| {
+        fixture.options.capture_last_location = false;
+        b.iter_custom(|iters| {
+            measure_repeated(&mut fixture, iters, |fixture| {
+                fixture.invoke(black_box(noop), &[]);
+            })
+        });
+        fixture.options.capture_last_location = true;
+    });
     benchmarks.bench_function("entry_function_noop", |b| {
         b.iter_custom(|iters| {
             measure_repeated(&mut fixture, iters, |fixture| {
