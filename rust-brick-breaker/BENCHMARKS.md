@@ -781,6 +781,42 @@ cargo bench --bench runtime --locked -- --save-baseline ogm109-lazy-host-consume
 cargo bench --bench runtime --locked -- --save-baseline ogm109-lazy-host-consumer-r3 --noplot "noop_hook_update|brick_breaker_steady_update"
 ```
 
+### Follow-up — avoid clearing initially empty VM register roots
+
+`VmFrame::new()` previously iterated over every register after `scope_reserve_root_slots()` and called `scope_clear_root()` for `Uninitialized`, `Cell` and `Token` registers. The scope API already initializes every reserved fixed slot to `ScopeRoot::EMPTY`. Those calls repeated scope/bounds validation and rewrote empty slots without changing the root set.
+
+The frame setup now visits only the verified entry-register window (parameters followed by captures). It publishes `RegisterValue::Value` entries through `scope_set_root()`; `Cell` captures remain reachable through the already-rooted activation environment, and all non-entry registers stay empty until `write_register()` publishes a value. The heap API and bytecode format are unchanged. This relies on the existing `scope_reserve_root_slots()` contract that fixed slots are initialized to `EMPTY`.
+
+#### Isolated wide-frame benchmark
+
+The benchmark fixture adds a nested function with 32 local registers and compares the same invocation with report-location capture disabled. This keeps source-location materialization out of the latency being used to inspect frame initialization. Six independent Criterion rounds per variant used 1 s warm-up, 2 s measurement target and 30 samples. Values are means of Criterion's per-round `mean.point_estimate`; outer ranges span the low/high bounds of the individual 95% confidence intervals and are **not pooled confidence intervals**.
+
+| Workload | Before rounds (us) | Before mean (us) | Before outer 95% CI (us) | After rounds (us) | After mean (us) | After outer 95% CI (us) |
+|---|---|---:|---:|---|---:|---:|
+| Nested wide frame, no last-location report | 37.224 / 34.719 / 50.473 / 41.055 / 45.935 / 36.655 | 41.010 | 33.170–59.540 | 38.299 / 36.866 / 40.114 / 39.288 / 37.592 / 43.227 | 39.231 | 34.847–46.319 |
+| Nested JavaScript call, default report | 12.679 / 12.769 / 10.045 | 11.831 | 9.480–13.807 | 10.676 / 9.722 / 10.211 | 10.203 | 9.269–11.157 |
+
+The wide-frame point estimate is **4.3% lower**; the default nested-call point estimate is **13.8% lower**. Both before/after outer ranges overlap, so neither result establishes a statistically conclusive latency improvement. The six wide-frame rounds also show substantial background variance; do not present the point-estimate deltas as guaranteed gains.
+
+#### Brick Breaker consumer validation
+
+The existing consumer harness was run in three rounds after this change. Ogma no-op lifecycle hook was 14.811 → 16.934 us (outer 95% CI 11.699–18.872 before, 13.100–23.768 after); steady update was 38.637 → 39.618 us (31.221–52.062 before, 32.117–50.010 after). The intervals overlap, and the no-op point estimate moved in the adverse direction. QuickJS controls in the after runs averaged 0.181 us for the no-op hook and 1.143 us for steady update; the runs also showed outliers. Consequently this consumer series does **not** demonstrate a reliable end-to-end speedup or a material regression.
+
+The implementation removes redundant root-slot operations based on the heap's existing invariant, but the current measurements do not meet the issue's statistical-improvement acceptance criterion. No FPS or general interpreter-performance claim is made.
+
+Reproduce from `rust-brick-breaker/`:
+
+```powershell
+cargo bench --bench portable_interpreter --locked --offline -- --save-baseline ogm109-wide-no-location-before-r1 --noplot "nested_javascript_call|nested_wide_frame_call_without_last_location"
+cargo bench --bench portable_interpreter --locked --offline -- --save-baseline ogm109-wide-no-location-before-r2 --noplot "nested_javascript_call|nested_wide_frame_call_without_last_location"
+cargo bench --bench portable_interpreter --locked --offline -- --save-baseline ogm109-wide-no-location-before-r3 --noplot "nested_javascript_call|nested_wide_frame_call_without_last_location"
+cargo bench --bench portable_interpreter --locked --offline -- --save-baseline ogm109-wide-no-location-after-r1 --noplot "nested_javascript_call|nested_wide_frame_call_without_last_location"
+cargo bench --bench portable_interpreter --locked --offline -- --save-baseline ogm109-wide-no-location-after-r2 --noplot "nested_javascript_call|nested_wide_frame_call_without_last_location"
+cargo bench --bench portable_interpreter --locked --offline -- --save-baseline ogm109-wide-no-location-after-r3 --noplot "nested_javascript_call|nested_wide_frame_call_without_last_location"
+```
+
+The additional rounds 4–6 for the wide-frame case were captured as `ogm109-wide-no-location-before-r4..r6` and `ogm109-wide-no-location-after-r4..r6` using the same 2 s / 30 sample group configuration.
+
 ### Environment
 
 | Item | Value |

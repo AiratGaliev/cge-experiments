@@ -19,6 +19,42 @@ const SOURCE: &str = r#"
 function noop() {}
 function leaf(value) { return value + 1; }
 function nested(value) { return leaf(value); }
+function wideFrame(value) {
+    let r0 = value + 1;
+    let r1 = r0 + 1;
+    let r2 = r1 + 1;
+    let r3 = r2 + 1;
+    let r4 = r3 + 1;
+    let r5 = r4 + 1;
+    let r6 = r5 + 1;
+    let r7 = r6 + 1;
+    let r8 = r7 + 1;
+    let r9 = r8 + 1;
+    let r10 = r9 + 1;
+    let r11 = r10 + 1;
+    let r12 = r11 + 1;
+    let r13 = r12 + 1;
+    let r14 = r13 + 1;
+    let r15 = r14 + 1;
+    let r16 = r15 + 1;
+    let r17 = r16 + 1;
+    let r18 = r17 + 1;
+    let r19 = r18 + 1;
+    let r20 = r19 + 1;
+    let r21 = r20 + 1;
+    let r22 = r21 + 1;
+    let r23 = r22 + 1;
+    let r24 = r23 + 1;
+    let r25 = r24 + 1;
+    let r26 = r25 + 1;
+    let r27 = r26 + 1;
+    let r28 = r27 + 1;
+    let r29 = r28 + 1;
+    let r30 = r29 + 1;
+    let r31 = r30 + 1;
+    return r31;
+}
+function nestedWide(value) { return wideFrame(value); }
 function arithmetic(iterations) {
     let total = 0;
     let index = 0;
@@ -49,6 +85,7 @@ globalThis.__ogma_update = noop;
 globalThis.noop = noop;
 globalThis.leaf = leaf;
 globalThis.nested = nested;
+globalThis.nestedWide = nestedWide;
 globalThis.arithmetic = arithmetic;
 globalThis.branch = branch;
 globalThis.readObject = readObject;
@@ -94,6 +131,7 @@ struct Fixture {
     noop: Value,
     lifecycle: Value,
     nested: Value,
+    nested_wide: Value,
     arithmetic: Value,
     branch: Value,
     read_object: Value,
@@ -170,6 +208,7 @@ impl Fixture {
         let noop = property(&mut heap, "noop");
         let lifecycle = property(&mut heap, "__ogma_update");
         let nested = property(&mut heap, "nested");
+        let nested_wide = property(&mut heap, "nestedWide");
         let arithmetic = property(&mut heap, "arithmetic");
         let branch = property(&mut heap, "branch");
         let read_object = property(&mut heap, "readObject");
@@ -213,6 +252,7 @@ impl Fixture {
             noop,
             lifecycle,
             nested,
+            nested_wide,
             arithmetic,
             branch,
             read_object,
@@ -302,6 +342,7 @@ fn bench_invocation_stages(c: &mut Criterion) {
     let noop = fixture.noop;
     let lifecycle = fixture.lifecycle;
     let nested = fixture.nested;
+    let nested_wide = fixture.nested_wide;
     let noop_id = fixture
         .module
         .functions()
@@ -359,6 +400,22 @@ fn bench_invocation_stages(c: &mut Criterion) {
                 fixture.invoke(black_box(nested), &[Value::number(41.0)]);
             })
         });
+    });
+    benchmarks.bench_function("nested_wide_frame_call", |b| {
+        b.iter_custom(|iters| {
+            measure_repeated(&mut fixture, iters, |fixture| {
+                fixture.invoke(black_box(nested_wide), &[Value::number(41.0)]);
+            })
+        });
+    });
+    benchmarks.bench_function("nested_wide_frame_call_without_last_location", |b| {
+        fixture.options.capture_last_location = false;
+        b.iter_custom(|iters| {
+            measure_repeated(&mut fixture, iters, |fixture| {
+                fixture.invoke(black_box(nested_wide), &[Value::number(41.0)]);
+            })
+        });
+        fixture.options.capture_last_location = true;
     });
     benchmarks.finish();
 }
