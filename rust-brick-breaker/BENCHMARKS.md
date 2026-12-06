@@ -817,6 +817,42 @@ cargo bench --bench portable_interpreter --locked --offline -- --save-baseline o
 
 The additional rounds 4–6 for the wide-frame case were captured as `ogm109-wide-no-location-before-r4..r6` and `ogm109-wide-no-location-after-r4..r6` using the same 2 s / 30 sample group configuration.
 
+### Follow-up — lazily index per-function source maps
+
+The CPU profiles showed `FunctionImage::location()` repeatedly scanning the source-map location array for the current byte offset, scanning the file table by ID, filtering lexical-scope and variable-location records by range, and parsing code-generation metadata. The result then cloned the selected JSON values into the public `InstructionLocation` snapshot.
+
+The new `FunctionSourceMapIndex` builds a per-function lookup index on the first actual `location()` request and retains it in `std::cell::OnceCell`. It indexes verified instruction offsets to source-map record and file-array positions, groups adjacent lexical-scope / variable-location records with equal ranges, and caches code-generation ID/version strings. It preserves the original record order, so it does not assume that source-map location records are sorted by byte offset. The regression test `source_location_lookup_handles_permuted_source_map_records` reverses the location records and compares every resolved source record, file, lexical scope and variable location against the original linear lookup behavior.
+
+The index is lazy by design: loading a module or invoking a hot path that never requests a source location does not build per-instruction index storage or scan its source-map tables. The returned `InstructionLocation` remains an owned snapshot; matching JSON values are still cloned as required by the existing API. The optimization removes repeated searches, not the public snapshot's ownership cost.
+
+#### Paired portable-interpreter microbenchmarks
+
+Three independent before/after Criterion rounds used the same benchmark filter, optimized profile, 1 s warm-up, 2 s measurement target and 30 samples per benchmark. Before rounds were collected before source-map indexing; after rounds include the lazy index. Point estimates and confidence bounds below use Criterion's `mean.point_estimate` and its per-round 95% confidence interval. The outer CI spans the lowest lower bound and highest upper bound across the three independent rounds; it is not a pooled interval. p50/p95/p99 are calculated from 90 normalized Criterion sample means per variant (30 per round, each sample's elapsed time divided by its iteration count), not individual invocation traces.
+
+| Workload | Before rounds (us) | Before mean (us) | Before outer 95% CI (us) | Before p50 / p95 / p99 (us) | After rounds (us) | After mean (us) | After outer 95% CI (us) | After p50 / p95 / p99 (us) |
+|---|---|---:|---:|---:|---|---:|---:|---:|
+| No-op callable, default report location | 2.9682 / 3.0402 / 2.8834 | 2.9639 | 2.8345–3.1689 | 2.8469 / 3.5571 / 3.6936 | 2.3540 / 2.5797 / 2.4052 | 2.4463 | 2.2290–2.7473 | 2.2639 / 3.3737 / 3.7822 |
+| No-op callable, report location disabled | 0.9590 / 1.2195 / 0.9985 | 1.0590 | 0.9369–1.2955 | 0.9875 / 1.4429 / 1.6204 | 1.2037 / 1.0754 / 0.9947 | 1.0913 | 0.9511–1.2729 | 1.0444 / 1.4685 / 1.6347 |
+| Nested wide-frame call, default report location | 39.5472 / 34.4965 / 31.2678 | 35.1038 | 30.7791–42.5644 | 33.2535 / 44.9866 / 60.6220 | 32.0542 / 34.4174 / 33.6377 | 33.3698 | 30.9108–35.6886 | 31.7894 / 40.1265 / 45.9344 |
+| Nested wide-frame call, report location disabled | 29.2022 / 35.1022 / 29.5537 | 31.2860 | 27.8107–39.2003 | 29.1658 / 42.3564 / 63.7300 | 28.9115 / 30.9282 / 39.3766 | 33.0721 | 28.1601–43.8907 | 30.7176 / 51.2930 / 66.5265 |
+
+The default-report no-op case improved by **17.5%** by the arithmetic mean of the three round point estimates. Its before/after outer 95% intervals do not overlap, providing the clearest evidence that repeated report-location resolution was a material hot-path cost. The no-location no-op control moved by +3.1%, but its broad before/after intervals overlap substantially; the lazy index therefore does not show a statistically established regression in the path that does not request location metadata. The nested wide-frame cases are noisy and their outer intervals overlap; their point-estimate changes (−4.9% with report location, +5.7% without) are not evidence of a reliable improvement or regression.
+
+The source-map optimization is retained for the isolated no-op report path result. It is not presented as a measured whole-game or general nested-call speedup. Debugger, explicit source-location and host call-site behavior remain covered by the existing regression suite.
+
+Reproduce from `rust-brick-breaker/`:
+
+```powershell
+cargo bench --bench portable_interpreter --locked --offline -- --save-baseline ogm109-location-before-r1 --noplot "cached_callable_noop|nested_wide_frame_call"
+cargo bench --bench portable_interpreter --locked --offline -- --save-baseline ogm109-location-before-r2 --noplot "cached_callable_noop|nested_wide_frame_call"
+cargo bench --bench portable_interpreter --locked --offline -- --save-baseline ogm109-location-before-r3 --noplot "cached_callable_noop|nested_wide_frame_call"
+cargo bench --bench portable_interpreter --locked --offline -- --save-baseline ogm109-location-after-r1 --noplot "cached_callable_noop|nested_wide_frame_call"
+cargo bench --bench portable_interpreter --locked --offline -- --save-baseline ogm109-location-after-r2 --noplot "cached_callable_noop|nested_wide_frame_call"
+cargo bench --bench portable_interpreter --locked --offline -- --save-baseline ogm109-location-after-r3 --noplot "cached_callable_noop|nested_wide_frame_call"
+```
+
+All six baseline directories and their `sample.json` / `estimates.json` files are retained under `target/criterion/` for this experiment; these local measurement artifacts are not committed.
+
 ### Environment
 
 | Item | Value |
