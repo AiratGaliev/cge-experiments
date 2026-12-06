@@ -726,6 +726,61 @@ cargo bench --bench runtime --locked --offline -- --save-baseline ogm109-report-
 cargo bench --bench runtime --locked --offline -- --save-baseline ogm109-report-location-consumer-r3 --noplot "noop_hook_update|brick_breaker_steady_update"
 ```
 
+### Follow-up — lazy host callback source-location materialization
+
+The host-call CPU path previously constructed `InstructionLocation` eagerly whenever a JavaScript function entered a registered host function or host capability. This work could include source-map lookup, file/scope/variable metadata scans and JSON cloning, even when the callback never inspected `HostCallContext::call_site()`.
+
+`HostCallContext` now retains a borrowed `FunctionImage` plus the verified instruction offset and a `std::cell::OnceCell<Option<InstructionLocation>>`. The public `call_site(&self) -> Option<&InstructionLocation>` API is unchanged:
+- callbacks that never call `call_site()` perform no source-location lookup or metadata cloning;
+- the first call resolves and caches the location;
+- repeated calls return the same cached reference;
+- callbacks invoked without an active JavaScript call site continue to receive `None`.
+
+The VM regression test `rust_host_callback_receives_verified_typescript_call_site_metadata` calls `call_site()` twice and checks pointer identity, in addition to checking the original TypeScript metadata. Debugger events and execution-report locations use independent paths and are not affected.
+
+#### Registered host callback microbenchmark
+
+The benchmark host validates its token and argument but intentionally does not inspect `call_site()`, making it representative of callbacks that do not need source diagnostics. Three independent Criterion rounds compared the eager implementation with lazy resolution. Each round used 1 s warm-up, a 2 s measurement target and 30 samples. Point estimates below are Criterion mean estimates in microseconds; the outer interval spans the low/high 95% bounds of the three separate rounds.
+
+| Variant | Before rounds (us) | Before mean (us) | Before outer 95% CI (us) | After rounds (us) | After mean (us) | After outer 95% CI (us) | Point-estimate ratio |
+|---|---|---:|---:|---|---:|---:|---:|
+| Default report capture | 8.7798 / 9.8077 / 8.2782 | 8.9552 | 8.0695–10.8230 | 5.7035 / 5.5072 / 5.4619 | 5.5575 | 5.2480–6.1134 | **1.61x** |
+| `capture_last_location = false` | 5.3757 / 5.8056 / 5.2329 | 5.4714 | 5.0686–6.0721 | 2.0519 / 1.9588 / 2.4659 | 2.1589 | 1.8914–2.6554 | **2.53x** |
+
+Both comparisons show non-overlapping outer ranges across the three rounds. The no-report-location variant benefits from both optimizations: skipping report snapshot materialization and avoiding host-call source metadata when the callback does not ask for it. Do not attribute the whole improvement to the `OnceCell` change alone; the default-report-capture row isolates the lazy host call-site change more directly.
+
+Reproduce from `rust-brick-breaker/`:
+
+```powershell
+cargo bench --bench portable_interpreter --locked -- --save-baseline ogm109-host-site-before-r1 --noplot registered_host_callback
+cargo bench --bench portable_interpreter --locked -- --save-baseline ogm109-host-site-before-r2 --noplot registered_host_callback
+cargo bench --bench portable_interpreter --locked -- --save-baseline ogm109-host-site-before-r3 --noplot registered_host_callback
+cargo bench --bench portable_interpreter --locked -- --save-baseline ogm109-host-site-after-r1 --noplot registered_host_callback
+cargo bench --bench portable_interpreter --locked -- --save-baseline ogm109-host-site-after-r2 --noplot registered_host_callback
+cargo bench --bench portable_interpreter --locked -- --save-baseline ogm109-host-site-after-r3 --noplot registered_host_callback
+```
+
+#### Brick Breaker consumer validation
+
+The real `OgmaScriptEngine::call_hook()` path and the pinned Brick Breaker steady-update benchmark were run with QuickJS controls in the same Criterion harness. The before rounds were recorded after the report-location opt-out and before lazy host call-site resolution; the after rounds include both optimizations.
+
+| Workload | Before rounds (us) | Before mean (us) | Before outer 95% CI (us) | After rounds (us) | After mean (us) | After outer 95% CI (us) |
+|---|---|---:|---:|---|---:|---:|
+| Ogma no-op lifecycle hook | 14.345 / 13.221 / 12.470 | 13.345 | 10.594–17.551 | 14.918 / 13.849 / 15.664 | 14.811 | 11.699–18.872 |
+| Ogma Brick Breaker steady update | 53.467 / 58.605 / 47.685 | 53.253 | 43.689–64.910 | 37.062 / 34.608 / 44.242 | 38.637 | 31.221–52.062 |
+| QuickJS no-op lifecycle hook (after control) | — | — | — | 0.164 / 0.170 / 0.160 | 0.165 | 0.156–0.175 |
+| QuickJS Brick Breaker steady update (after control) | — | — | — | 0.947 / 0.976 / 1.112 | 1.012 | 0.922–1.173 |
+
+The Brick Breaker point estimate is about **27.5% lower** after the change (approximately **1.38x**), while the Ogma no-op hook shows no point-estimate improvement. The outer confidence ranges for the Brick Breaker before/after runs still overlap, so this consumer result is encouraging but **not statistically conclusive** as an end-to-end speedup. The isolated host-callback microbenchmark provides the clearer evidence for the lazy lookup optimization. These measurements are runtime script benchmarks, not whole-game FPS or frame-budget guarantees.
+
+Reproduce from `rust-brick-breaker/`:
+
+```powershell
+cargo bench --bench runtime --locked -- --save-baseline ogm109-lazy-host-consumer-r1 --noplot "noop_hook_update|brick_breaker_steady_update"
+cargo bench --bench runtime --locked -- --save-baseline ogm109-lazy-host-consumer-r2 --noplot "noop_hook_update|brick_breaker_steady_update"
+cargo bench --bench runtime --locked -- --save-baseline ogm109-lazy-host-consumer-r3 --noplot "noop_hook_update|brick_breaker_steady_update"
+```
+
 ### Environment
 
 | Item | Value |

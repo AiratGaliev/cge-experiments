@@ -423,6 +423,15 @@ fn bench_dispatch_operations(c: &mut Criterion) {
             })
         });
     });
+    benchmarks.bench_function("registered_host_callback_without_last_location", |b| {
+        fixture.options.capture_last_location = false;
+        b.iter_custom(|iters| {
+            measure_repeated(&mut fixture, iters, |fixture| {
+                fixture.invoke(black_box(host_call), &[]);
+            })
+        });
+        fixture.options.capture_last_location = true;
+    });
     benchmarks.finish();
 }
 
