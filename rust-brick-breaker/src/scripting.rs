@@ -1558,9 +1558,18 @@ impl OgmaScriptEngine {
         let Some(function_id) = self.hooks.get(&hook).cloned() else {
             return Ok(());
         };
+        // The lifecycle host consumes only completion. Avoid rebuilding a full
+        // source-map snapshot for every hot update() invocation.
         let report = self
             .context
-            .execute_persistent(&function_id, &[], ExecutionRequest::default())
+            .execute_persistent(
+                &function_id,
+                &[],
+                ExecutionRequest {
+                    capture_last_location: false,
+                    ..ExecutionRequest::default()
+                },
+            )
             .map_err(|error| anyhow::anyhow!("execute {}() in Ogma: {error:?}", hook.name()))?;
         Self::finish_completion(&mut self.context, report.completion, hook.name())
     }
