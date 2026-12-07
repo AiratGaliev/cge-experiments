@@ -401,6 +401,15 @@ fn bench_invocation_stages(c: &mut Criterion) {
             })
         });
     });
+    benchmarks.bench_function("nested_javascript_call_without_last_location", |b| {
+        fixture.options.capture_last_location = false;
+        b.iter_custom(|iters| {
+            measure_repeated(&mut fixture, iters, |fixture| {
+                fixture.invoke(black_box(nested), &[Value::number(41.0)]);
+            })
+        });
+        fixture.options.capture_last_location = true;
+    });
     benchmarks.bench_function("nested_wide_frame_call", |b| {
         b.iter_custom(|iters| {
             measure_repeated(&mut fixture, iters, |fixture| {
