@@ -30,13 +30,28 @@ jobs:
           path: cge-experiments
 
       # The consumer uses ../ogma as a sibling workspace dependency.
-      # Merge the matching Ogma OGM-100 implementation into dev before
-      # running consumer CI so this checkout contains the required APIs.
+      # Prefer the matching task branch so cross-repository PRs compile against
+      # the exact Ogma API under review. Fall back to dev for unrelated work.
+      - name: Resolve matching Ogma workspace revision
+        id: ogma-ref
+        shell: bash
+        env:
+          HEAD_BRANCH: ${{ github.head_ref || '' }}
+        run: |
+          set -euo pipefail
+          ogma_ref=dev
+          if [[ -n "$HEAD_BRANCH" ]] && git ls-remote --exit-code --heads \
+            https://github.com/AiratGaliev/ogma.git "refs/heads/$HEAD_BRANCH" >/dev/null; then
+            ogma_ref="$HEAD_BRANCH"
+          fi
+          echo "Resolved Ogma workspace revision: $ogma_ref"
+          echo "ref=$ogma_ref" >> "$GITHUB_OUTPUT"
+
       - name: Checkout Ogma workspace
         uses: actions/checkout@v4
         with:
           repository: AiratGaliev/ogma
-          ref: dev
+          ref: ${{ steps.ogma-ref.outputs.ref }}
           path: ogma
 
       - name: Validate pull request routing
