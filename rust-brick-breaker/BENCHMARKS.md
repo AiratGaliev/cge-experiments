@@ -868,3 +868,87 @@ All six baseline directories and their `sample.json` / `estimates.json` files ar
 | CGE base commit | `56ed954` (`origin/dev` at branch creation) |
 
 All timings are machine-specific. The benchmark code and report belong to `cge-experiments`; interpreter/runtime implementation belongs to the separate `ogma` repository.
+
+## OGM-100 process-memory acceptance evidence and decision (2026-12-08)
+
+The earlier report explicitly lacked a process RSS / peak-working-set A/B. This section adds a reproducible Windows process-level comparison for the current Brick Breaker consumer integration. Raw per-process observations are committed in evidence/ogm100-memory-footprint-windows-2026-12-08.json.
+
+### Method
+
+- The probe is examples/memory_footprint_probe.rs; the Windows sampler is scripts/measure_memory_footprint.ps1.
+- Build the same optimized consumer executable and run each backend in a fresh process:
+
+      cargo build --release --example memory_footprint_probe --locked --offline
+      .\scripts\measure_memory_footprint.ps1 -Rounds 3
+
+- Each process uses the same assets/game.js, the same ScriptRuntime host-facing lifecycle/update API, a 32,768-entry audio queue, the same initial entity map and a 1/60-second fixed update. It initializes the game, sends one Space press, executes 10,000 update calls, drains/applies entity position and destroy commands, and holds the live runtime for five seconds while the parent samples process counters.
+- The parent captures baseline WorkingSet64 and PrivateMemorySize64 before runtime construction, Windows Process.PeakWorkingSet64 (the process peak since launch), current PrivateMemorySize64 at the READY marker, PeakPagedMemorySize64, and a 10 ms sampled maximum after READY. The OS peak properties include startup/initialization; the sampled maximum is explicitly only the post-READY hold interval.
+- Three independent fresh processes were run per backend. All six returned exit code 0 and reported 44 initialized entities. No renderer, GPU, Jolt stepping, Flecs world or presentation loop is involved.
+
+### Results
+
+Values are MiB (bytes divided by 1,048,576). Each cell lists the three independent process runs; medians are calculated across those three observations, without treating them as Criterion confidence intervals.
+
+| Process metric | QuickJS runs | QuickJS median | Ogma runs | Ogma median |
+|---|---:|---:|---:|---:|
+| Baseline working set before runtime creation | 4.430 / 4.430 / 4.438 | 4.430 | 4.426 / 4.434 / 4.430 | 4.430 |
+| Peak working set since process launch | 6.055 / 6.070 / 6.051 | 6.055 | 103.582 / 103.961 / 103.305 | 103.582 |
+| Maximum sampled working set after READY | 6.055 / 6.059 / 6.051 | 6.055 | 70.105 / 70.617 / 70.184 | 70.184 |
+| Private bytes at READY | 1.895 / 1.898 / 1.883 | 1.895 | 67.270 / 67.574 / 67.191 | 67.270 |
+| Peak paged memory since process launch | 1.914 / 1.973 / 1.902 | 1.914 | 101.312 / 101.656 / 101.090 | 101.312 |
+
+For this consumer path, Ogma's median process peak working set is about **17.1×** the QuickJS result, and private bytes at READY are about **35.5×**. Baseline process working sets are effectively equal. Windows' process-level peak working set is the principal resident-memory measure here; PeakPagedMemorySize64 is reported separately as the process peak paged-memory counter and is not relabelled as RSS or runtime heap. The lower post-READY sampled working-set maximum for Ogma does not override the larger process peak: the OS peak counter includes short-lived peaks during Ogma's source parse/compile/verify/load phase that a later 10 ms sample can miss.
+
+### Interpretation and limits
+
+This is an end-to-end **consumer process** measurement for the current integration. OgmaScriptEngine::from_source parses and compiles the pinned JavaScript to verified OGMB in-process before running the game. Consequently, the Ogma process footprint includes the OXC frontend/compiler and startup allocations as well as OGMB/runtime/host state; QuickJS does not execute that Ogma frontend. The result is valid evidence for the current source-at-launch consumer path, but it is **not** an isolated measurement of the interpreter's managed heap and must not be generalized to a consumer that compiles OGMB ahead of time and only loads the artifact. That precompiled-artifact process-memory A/B has not been measured. Runtime heap-budget accounting, allocator-requested-byte observations and capacity-release tests remain separate metrics; they are not numerically interchangeable with Windows private bytes or working set.
+
+### Evidence-based M2 decision
+
+**Conditional Go for the bounded interpreter-only Brick Breaker pilot; No-Go for replacing QuickJS-NG as the general or production runtime on the current evidence.**
+
+The conditional pilot result is supported by the deterministic headless game tests, the selectable QuickJS reference backend, the supported TypeScript compile path, and a recorded desktop smoke that confirmed Ogma startup, initialization and clean shutdown. The desktop smoke did not visually inspect or manually play through every gameplay state; the deterministic headless tests remain the parity gate for launch, paddle input, collisions/brick scoring, lives, victory, game-over and restart.
+
+The constraint is substantive, not cosmetic: final Ogma Brick Breaker steady-update latency is about 60× the QuickJS control, the generic 256-position host batch remains a serious scalability limitation, and the current source-at-launch consumer has materially higher process memory. The sample game remains runnable and testable on Ogma, but this evidence does not justify removing the QuickJS reference or claiming general ECMAScript/runtime parity. A production replacement decision requires, at minimum, a separate precompiled-OGMB process-memory run, work on the memory/startup footprint and large host-batch path, and interactive gameplay inspection beyond the startup/initialization/clean-shutdown smoke.
+
+## OGM-100 process-memory acceptance evidence and decision (2026-12-08)
+
+The earlier report explicitly lacked a process RSS / peak-working-set A/B. This section adds a reproducible Windows process-level comparison for the current Brick Breaker consumer integration. Raw per-process observations are committed in evidence/ogm100-memory-footprint-windows-2026-12-08.json.
+
+### Method
+
+- The probe is examples/memory_footprint_probe.rs; the Windows sampler is scripts/measure_memory_footprint.ps1.
+- Build the same optimized consumer executable and run each backend in a fresh process:
+
+      cargo build --release --example memory_footprint_probe --locked --offline
+      .\scripts\measure_memory_footprint.ps1 -Rounds 3
+
+- Each process uses the same assets/game.js, the same ScriptRuntime host-facing lifecycle/update API, a 32,768-entry audio queue, the same initial entity map and a 1/60-second fixed update. It initializes the game, sends one Space press, executes 10,000 update calls, drains/applies entity position and destroy commands, and holds the live runtime for five seconds while the parent samples process counters.
+- The parent captures baseline WorkingSet64 and PrivateMemorySize64 before runtime construction, Windows Process.PeakWorkingSet64 (the process peak since launch), current PrivateMemorySize64 at the READY marker, PeakPagedMemorySize64, and a 10 ms sampled maximum after READY. The OS peak properties include startup/initialization; the sampled maximum is explicitly only the post-READY hold interval.
+- Three independent fresh processes were run per backend. All six returned exit code 0 and reported 44 initialized entities. No renderer, GPU, Jolt stepping, Flecs world or presentation loop is involved.
+
+### Results
+
+Values are MiB (bytes divided by 1,048,576). Each cell lists the three independent process runs; medians are calculated across those three observations, without treating them as Criterion confidence intervals.
+
+| Process metric | QuickJS runs | QuickJS median | Ogma runs | Ogma median |
+|---|---:|---:|---:|---:|
+| Baseline working set before runtime creation | 4.430 / 4.430 / 4.438 | 4.430 | 4.426 / 4.434 / 4.430 | 4.430 |
+| Peak working set since process launch | 6.055 / 6.070 / 6.051 | 6.055 | 103.582 / 103.961 / 103.305 | 103.582 |
+| Maximum sampled working set after READY | 6.055 / 6.059 / 6.051 | 6.055 | 70.105 / 70.617 / 70.184 | 70.184 |
+| Private bytes at READY | 1.895 / 1.898 / 1.883 | 1.895 | 67.270 / 67.574 / 67.191 | 67.270 |
+| Peak paged memory since process launch | 1.914 / 1.973 / 1.902 | 1.914 | 101.312 / 101.656 / 101.090 | 101.312 |
+
+For this consumer path, Ogma's median process peak working set is about **17.1×** the QuickJS result, and private bytes at READY are about **35.5×**. Baseline process working sets are effectively equal. Windows' process-level peak working set is the principal resident-memory measure here; PeakPagedMemorySize64 is reported separately as the process peak paged-memory counter and is not relabelled as RSS or runtime heap. The lower post-READY sampled working-set maximum for Ogma does not override the larger process peak: the OS peak counter includes short-lived peaks during Ogma's source parse/compile/verify/load phase that a later 10 ms sample can miss.
+
+### Interpretation and limits
+
+This is an end-to-end **consumer process** measurement for the current integration. OgmaScriptEngine::from_source parses and compiles the pinned JavaScript to verified OGMB in-process before running the game. Consequently, the Ogma process footprint includes the OXC frontend/compiler and startup allocations as well as OGMB/runtime/host state; QuickJS does not execute that Ogma frontend. The result is valid evidence for the current source-at-launch consumer path, but it is **not** an isolated measurement of the interpreter's managed heap and must not be generalized to a consumer that compiles OGMB ahead of time and only loads the artifact. That precompiled-artifact process-memory A/B has not been measured. Runtime heap-budget accounting, allocator-requested-byte observations and capacity-release tests remain separate metrics; they are not numerically interchangeable with Windows private bytes or working set.
+
+### Evidence-based M2 decision
+
+**Conditional Go for the bounded interpreter-only Brick Breaker pilot; No-Go for replacing QuickJS-NG as the general or production runtime on the current evidence.**
+
+The conditional pilot result is supported by the deterministic headless game tests, the selectable QuickJS reference backend, the supported TypeScript compile path, and a recorded desktop smoke that confirmed Ogma startup, initialization and clean shutdown. The desktop smoke did not visually inspect or manually play through every gameplay state; the deterministic headless tests remain the parity gate for launch, paddle input, collisions/brick scoring, lives, victory, game-over and restart.
+
+The constraint is substantive, not cosmetic: final Ogma Brick Breaker steady-update latency is about 60× the QuickJS control, the generic 256-position host batch remains a serious scalability limitation, and the current source-at-launch consumer has materially higher process memory. The sample game remains runnable and testable on Ogma, but this evidence does not justify removing the QuickJS reference or claiming general ECMAScript/runtime parity. A production replacement decision requires, at minimum, a separate precompiled-OGMB process-memory run, work on the memory/startup footprint and large host-batch path, and interactive gameplay inspection beyond the startup/initialization/clean-shutdown smoke.

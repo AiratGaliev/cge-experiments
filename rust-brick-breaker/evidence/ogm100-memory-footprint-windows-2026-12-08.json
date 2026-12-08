@@ -1,0 +1,80 @@
+﻿[
+    {
+        "backend":  "quickjs",
+        "round":  1,
+        "baseline_working_set_bytes":  4644864,
+        "baseline_private_bytes":  1134592,
+        "peak_working_set_bytes":  6348800,
+        "maximum_sampled_working_set_after_ready_bytes":  6348800,
+        "private_bytes_at_ready":  1986560,
+        "maximum_sampled_private_bytes_after_ready":  1986560,
+        "peak_paged_memory_bytes":  2007040,
+        "ready_marker":  "READY backend=QuickJs frames=10000 entities=44",
+        "exit_code":  0
+    },
+    {
+        "backend":  "quickjs",
+        "round":  2,
+        "baseline_working_set_bytes":  4644864,
+        "baseline_private_bytes":  1134592,
+        "peak_working_set_bytes":  6365184,
+        "maximum_sampled_working_set_after_ready_bytes":  6352896,
+        "private_bytes_at_ready":  1990656,
+        "maximum_sampled_private_bytes_after_ready":  1990656,
+        "peak_paged_memory_bytes":  2068480,
+        "ready_marker":  "READY backend=QuickJs frames=10000 entities=44",
+        "exit_code":  0
+    },
+    {
+        "backend":  "quickjs",
+        "round":  3,
+        "baseline_working_set_bytes":  4653056,
+        "baseline_private_bytes":  1138688,
+        "peak_working_set_bytes":  6344704,
+        "maximum_sampled_working_set_after_ready_bytes":  6344704,
+        "private_bytes_at_ready":  1974272,
+        "maximum_sampled_private_bytes_after_ready":  1974272,
+        "peak_paged_memory_bytes":  1994752,
+        "ready_marker":  "READY backend=QuickJs frames=10000 entities=44",
+        "exit_code":  0
+    },
+    {
+        "backend":  "ogma",
+        "round":  1,
+        "baseline_working_set_bytes":  4640768,
+        "baseline_private_bytes":  1134592,
+        "peak_working_set_bytes":  108613632,
+        "maximum_sampled_working_set_after_ready_bytes":  73510912,
+        "private_bytes_at_ready":  70537216,
+        "maximum_sampled_private_bytes_after_ready":  70537216,
+        "peak_paged_memory_bytes":  106233856,
+        "ready_marker":  "READY backend=Ogma frames=10000 entities=44",
+        "exit_code":  0
+    },
+    {
+        "backend":  "ogma",
+        "round":  2,
+        "baseline_working_set_bytes":  4648960,
+        "baseline_private_bytes":  1138688,
+        "peak_working_set_bytes":  109010944,
+        "maximum_sampled_working_set_after_ready_bytes":  74047488,
+        "private_bytes_at_ready":  70856704,
+        "maximum_sampled_private_bytes_after_ready":  70856704,
+        "peak_paged_memory_bytes":  106594304,
+        "ready_marker":  "READY backend=Ogma frames=10000 entities=44",
+        "exit_code":  0
+    },
+    {
+        "backend":  "ogma",
+        "round":  3,
+        "baseline_working_set_bytes":  4644864,
+        "baseline_private_bytes":  1134592,
+        "peak_working_set_bytes":  108322816,
+        "maximum_sampled_working_set_after_ready_bytes":  73592832,
+        "private_bytes_at_ready":  70455296,
+        "maximum_sampled_private_bytes_after_ready":  70455296,
+        "peak_paged_memory_bytes":  106000384,
+        "ready_marker":  "READY backend=Ogma frames=10000 entities=44",
+        "exit_code":  0
+    }
+]
